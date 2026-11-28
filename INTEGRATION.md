@@ -1,8 +1,17 @@
 # INTEGRATION.md — wiring safety into `agent.py`
 
-**Owner:** safety-rails subagent. **Do not edit `agent.py` by hand for this
-— paste the snippet below into it.** All modules are stdlib-only, mock-only
-(never real Gmail, never a real email to a real person).
+**Owner:** safety-rails subagent. **Status 2026-11-28 ~12:00 CST:
+implemented.** `execute_approved()` is now real code in `agent.py`
+(it drains `status == "approved"` items, re-checks the kill switch
+before each effect, executes mock-only SEND / CALENDAR_CREATE,
+`mark_executed`s each item, and records the mail in the
+processed-mail ledger). It is wired to the CLI
+(`--execute-approved`) and to the panel (POST `/execute-approved`,
+button rendered only when an executor is wired in — see `panel.py`
+`_default_wiring`). The snippet below is kept as the design record;
+the shipped `run_once` differs from it in the details that matter
+(it takes one mail, not the whole inbox; its approval/execution path
+is in steps 8–9 of `run_once`).
 
 ## Files
 

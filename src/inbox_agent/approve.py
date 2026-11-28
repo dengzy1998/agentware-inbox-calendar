@@ -54,11 +54,51 @@ class ApprovalQueue:
                 decided_ts TEXT
             )"""
         )
+        # Executed-mail ledger: one row per mail_id already handled
+        # (archived / ask_user / awaiting_approval / executed). A
+        # re-delivered mail is skipped at the top of run_once, so it can
+        # never be sent or booked twice — even after execution, even
+        # after a restart with the same DB.
+        self._conn.execute(
+            """CREATE TABLE IF NOT EXISTS processed_mail (
+                mail_id TEXT PRIMARY KEY,
+                outcome TEXT NOT NULL,
+                ts      TEXT NOT NULL
+            )"""
+        )
         self._conn.commit()
+
+    def record_processed(self, mail_id: str, outcome: str) -> None:
+        """Mark a mail handled (idempotent: first outcome wins)."""
+        ts = datetime.now().isoformat(timespec="seconds")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO processed_mail (mail_id, outcome, ts)"
+            " VALUES (?, ?, ?)",
+            (str(mail_id), outcome, ts),
+        )
+        self._conn.commit()
+
+    def was_processed(self, mail_id: str) -> bool:
+        cur = self._conn.execute(
+            "SELECT 1 FROM processed_mail WHERE mail_id=?", (str(mail_id),))
+        return cur.fetchone() is not None
+
+    def processed_outcome(self, mail_id: str):
+        cur = self._conn.execute(
+            "SELECT outcome FROM processed_mail WHERE mail_id=?",
+            (str(mail_id),))
+        row = cur.fetchone()
+        return row[0] if row else None
 
     # -- writes -----------------------------------------------------------
     def submit(self, kind: str, payload: dict) -> int:
-        """Queue a destructive action; return its id (status='pending')."""
+        """Queue a destructive action; return its id (status='pending').
+
+        Validates the kind against the policy: unknown kinds and READ
+        are refused — a typo'd kind must never silently enter the queue.
+        """
+        if kind not in POLICY or kind == "READ":
+            raise ValueError(f"cannot submit kind {kind!r} to the approval queue")
         ts = datetime.now().isoformat(timespec="seconds")
         cur = self._conn.execute(
             "INSERT INTO approvals (kind, payload, status, ts)"

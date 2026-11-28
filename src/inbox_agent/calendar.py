@@ -33,13 +33,16 @@ MONTHS = {
 }
 
 _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\s*([AaPp][Mm])?\b")
-_TIME_AMPM_RE = re.compile(r"\b(\d{1,2})\s*([AaPp][Mm])\b")
+# Lookbehind (?<![\d:]) stops the bare "00pm" inside "2:00pm" matching
+# as a separate AM/PM token (hour 0 < 1 -> spurious "malformed" error).
+_TIME_AMPM_RE = re.compile(r"(?<![\d:])\b(\d{1,2})\s*([AaPp][Mm])\b")
 _WEEKDAY_RE = re.compile(
     r"\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
     re.IGNORECASE,
 )
 _WEEKDAY_ABBR_RE = re.compile(
     r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b",
+    re.IGNORECASE,
 )
 _MONTHDAY_RE = re.compile(
     r"\b(January|February|March|April|May|June|July|August|September|October|"
@@ -47,6 +50,14 @@ _MONTHDAY_RE = re.compile(
     r"\s+(\d{1,2})(?:st|nd|rd|th)?\b",
     re.IGNORECASE,
 )
+# Day-first dates: "1 December", "5 Jan".
+_DAYMONTH_RE = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+"
+    r"(January|February|March|April|May|June|July|August|September|October|"
+    r"November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b",
+    re.IGNORECASE,
+)
+_RELATIVE_RE = re.compile(r"\b(today|tomorrow)\b", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
 # Any word ending in "day" that is not a real weekday, e.g. "Blursday".
 # Common English words ending in "day" are excluded so ordinary mail
@@ -72,44 +83,66 @@ def _validate_time_tokens(text: str):
             raise ValueError(f"invalid time {m.group(0)!r}")
 
 
-def _parse_time_token(text: str):
-    """Return (hour, minute) or None; assumes tokens were validated."""
-    m = _TIME_RE.search(text)
-    if m:
-        hour, minute, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
-        if ampm:
-            if ampm.lower() == "pm" and hour < 12:
-                hour += 12
-            if ampm.lower() == "am" and hour == 12:
-                hour = 0
-        return hour, minute
-    m = _TIME_AMPM_RE.search(text)
-    if m:
+def _apply_ampm(hour: int, ampm) -> int:
+    """Apply an am/pm suffix to a 12-hour hour."""
+    if not ampm:
+        return hour
+    if ampm.lower() == "pm" and hour < 12:
+        return hour + 12
+    if ampm.lower() == "am" and hour == 12:
+        return 0
+    return hour
+
+
+def _time_tokens_with_pos(text: str) -> list:
+    """All time tokens as (start, hour, minute), deduped by span.
+
+    ``_TIME_RE`` matches ``H:MM`` (with optional am/pm) and
+    ``_TIME_AMPM_RE`` matches bare ``2pm``; a bare token whose span lies
+    inside a ``H:MM`` match (e.g. the ``00pm`` of ``2:00pm``) is skipped
+    — the lookbehind on ``_TIME_AMPM_RE`` already blocks that, this is
+    belt-and-braces.
+    """
+    tokens = []
+    taken = []
+    for m in _TIME_RE.finditer(text):
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour <= 23 and minute <= 59:
+            tokens.append((m.start(), _apply_ampm(hour, m.group(3)), minute))
+            taken.append((m.start(), m.end()))
+    for m in _TIME_AMPM_RE.finditer(text):
+        if any(s <= m.start() and m.end() <= e for s, e in taken):
+            continue
         hour, ampm = int(m.group(1)), m.group(2).lower()
-        if ampm == "pm" and hour < 12:
-            hour += 12
-        if ampm == "am" and hour == 12:
-            hour = 0
-        return hour, 0
-    return None
+        if 1 <= hour <= 12:
+            tokens.append((m.start(), _apply_ampm(hour, ampm), 0))
+    tokens.sort(key=lambda t: t[0])
+    return tokens
+
+
+def _parse_time_token(text: str, prefer_after: int | None = None):
+    """Return (hour, minute) or None.
+
+    With ``prefer_after`` (the end of the date mention), the time token
+    nearest at/after that position wins — so "call at 9am, meet Thursday
+    at 2pm" books Thursday 14:00, not 09:00. Without it, the first
+    token in the text wins (Day-1 behaviour).
+    """
+    tokens = _time_tokens_with_pos(text)
+    if not tokens:
+        return None
+    if prefer_after is None:
+        return tokens[0][1], tokens[0][2]
+    after = [t for t in tokens if t[0] >= prefer_after]
+    if after:
+        return after[0][1], after[0][2]
+    nearest = min(tokens, key=lambda t: prefer_after - t[0])
+    return nearest[1], nearest[2]
 
 
 def find_time_tokens(text: str) -> set:
     """Distinct (hour, minute) time-of-day tokens in the text."""
-    found = set()
-    for m in _TIME_RE.finditer(text):
-        hour, minute = int(m.group(1)), int(m.group(2))
-        if hour <= 23 and minute <= 59:
-            found.add((hour, minute))
-    for m in _TIME_AMPM_RE.finditer(text):
-        hour, ampm = int(m.group(1)), m.group(2).lower()
-        if 1 <= hour <= 12:
-            if ampm == "pm" and hour < 12:
-                hour += 12
-            if ampm == "am" and hour == 12:
-                hour = 0
-            found.add((hour, 0))
-    return found
+    return {(h, m) for _, h, m in _time_tokens_with_pos(text)}
 
 
 def _next_weekday(ref: date, weekday: int) -> date:
@@ -144,6 +177,7 @@ def parse_meeting_time(text: str, ref_date: date | None = None):
             raise ValueError(f"unknown weekday {token!r}")
 
     day = None
+    date_end = None
     m = _ISO_DATE_RE.search(text)
     if m:
         year, month, day_num = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -151,6 +185,7 @@ def parse_meeting_time(text: str, ref_date: date | None = None):
             day = date(year, month, day_num)
         except ValueError as exc:
             raise ValueError(f"invalid date {m.group(0)!r}") from exc
+        date_end = m.end()
     if day is None:
         m = _MONTHDAY_RE.search(text)
         if m:
@@ -160,24 +195,80 @@ def parse_meeting_time(text: str, ref_date: date | None = None):
             try:
                 candidate = date(year, month, day_num)
             except ValueError as exc:
-                raise ValueError(f"invalid date {m.group(0)!r}") from exc
+                if month == 2 and day_num == 29:
+                    # Feb 29 in a non-leap year: roll to the next leap year.
+                    candidate = None
+                    for y in range(year + 1, year + 9):
+                        try:
+                            candidate = date(y, 2, 29)
+                            break
+                        except ValueError:
+                            continue
+                    if candidate is None:  # pragma: no cover - cannot happen
+                        raise ValueError(f"invalid date {m.group(0)!r}") from exc
+                else:
+                    raise ValueError(f"invalid date {m.group(0)!r}") from exc
+            if candidate < ref_date:
+                try:
+                    candidate = date(year + 1, month, day_num)
+                except ValueError as exc:
+                    if month == 2 and day_num == 29:
+                        for y in range(year + 2, year + 10):
+                            try:
+                                candidate = date(y, 2, 29)
+                                break
+                            except ValueError:
+                                continue
+                    else:
+                        raise ValueError(f"invalid date {m.group(0)!r}") from exc
+            day = candidate
+            date_end = m.end()
+    if day is None:
+        m = _DAYMONTH_RE.search(text)
+        if m:
+            day_num = int(m.group(1))
+            month = MONTHS[m.group(2).lower()]
+            year = ref_date.year
+            try:
+                candidate = date(year, month, day_num)
+            except ValueError as exc:
+                if month == 2 and day_num == 29:
+                    candidate = None
+                    for y in range(year + 1, year + 9):
+                        try:
+                            candidate = date(y, 2, 29)
+                            break
+                        except ValueError:
+                            continue
+                    if candidate is None:  # pragma: no cover
+                        raise ValueError(f"invalid date {m.group(0)!r}") from exc
+                else:
+                    raise ValueError(f"invalid date {m.group(0)!r}") from exc
             if candidate < ref_date:
                 candidate = date(year + 1, month, day_num)
             day = candidate
+            date_end = m.end()
+    if day is None:
+        m = _RELATIVE_RE.search(text)
+        if m:
+            day = ref_date if m.group(1).lower() == "today" else ref_date + timedelta(days=1)
+            date_end = m.end()
     if day is None:
         m = _WEEKDAY_RE.search(text)
         if m:
             day = _next_weekday(ref_date, WEEKDAYS[m.group(1).lower()])
+            date_end = m.end()
     if day is None:
         m = _WEEKDAY_ABBR_RE.search(text)
         if m:
             day = _next_weekday(ref_date, _WEEKDAY_ABBR[m.group(1).lower()])
+            date_end = m.end()
 
     if day is None:
         # A bare time with no day is not a schedulable mention.
         return None
 
-    parsed_time = _parse_time_token(text)
+    parsed_time = _parse_time_token(text, prefer_after=date_end)
     return {
         "date": day,
         "time": time(*parsed_time) if parsed_time else None,
@@ -254,14 +345,18 @@ class CalendarOps:
         start, end = _coerce_dt(start), _coerce_dt(end)
         if end <= start:
             raise ValueError("event end must be after start")
-        day = start.date()
-        for existing in self.backend.list_events(day):
-            e_start, e_end = _coerce_dt(existing["start"]), _coerce_dt(existing["end"])
-            if start < e_end and end > e_start:
-                raise ValueError(
-                    f"double-booking: overlaps {existing.get('title')} "
-                    f"({existing['start']}–{existing['end']})"
-                )
+        # Check the start day, the end day, and the day before the start:
+        # an event spanning midnight (23:00-01:00) lives on the previous
+        # day's list but overlaps the next day's early hours.
+        days = {start.date() - timedelta(days=1), start.date(), end.date()}
+        for day in sorted(days):
+            for existing in self.backend.list_events(day):
+                e_start, e_end = _coerce_dt(existing["start"]), _coerce_dt(existing["end"])
+                if start < e_end and end > e_start:
+                    raise ValueError(
+                        f"double-booking: overlaps {existing.get('title')} "
+                        f"({existing['start']}–{existing['end']})"
+                    )
         return self.backend.create_event(
             title, start.isoformat(), end.isoformat(), list(attendees or [])
         )

@@ -9,19 +9,22 @@ from inbox_agent.mail_mock import MockCalendar, MockGmail
 
 def test_seed_loads_ten_mails_covering_all_scenarios():
     gmail = MockGmail()
-    assert len(gmail.list_all()) == 10
+    assert len(gmail.list_all()) == 12
     subjects = [m["subject"] for m in gmail.list_all()]
     assert any("URGENT" in s for s in subjects)
     assert any("Invoice" in s for s in subjects)
     assert any("Blursday" in s for s in subjects)
     assert any("verify your mailbox" in s for s in subjects)
+    # L10: the seed also exercises the firewall paths.
+    assert any("Q3 budget" in s for s in subjects)
+    assert any("Sync Tuesday at 11:00" in s for s in subjects)
 
 
 def test_list_unread_then_mark_read():
     gmail = MockGmail()
-    assert len(gmail.list_unread()) == 10
+    assert len(gmail.list_unread()) == 12
     gmail.mark_read("m001")
-    assert len(gmail.list_unread()) == 9
+    assert len(gmail.list_unread()) == 11
     assert gmail.read("m001")["read"] is True
 
 

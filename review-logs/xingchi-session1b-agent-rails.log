@@ -1,0 +1,2953 @@
+Reading additional input from stdin...
+OpenAI Codex v0.170.0
+--------
+workdir: /home/hatch/workspace/agentware-inbox-calendar
+model: gpt-6.1-sol
+provider: xingchi
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: none
+reasoning summaries: none
+session id: 01a22021-68b5-7893-a319-4ddbf408eac0
+--------
+user
+Senior code review, READ-ONLY, repo /home/hatch/workspace/agentware-inbox-calendar. Read src/inbox_agent/agent.py, approve.py, audit.py, killswitch.py, panel.py, run.py. Policy: SEND and CALENDAR_CREATE need human approval; kill switch must block every action. Keep your final answer SHORT: a numbered list only, max 12 findings, each one line of file:line + what happens + one-line fix, with severity. Focus ONLY on: (1) any path where mail_backend.send or calendar.create_event executes without a prior approval record (check the auto_approve loop, mark_executed swallowed exceptions, approval.approve without status check); (2) double-execution on re-delivery after approval/execution — _duplicate_pending only checks pending approvals; (3) agent.py never calls check_or_raise, it uses its own kill_engaged helper — any gap, e.g. audit writes before the first check, or no re-check between approval.approve and the effect; (4) no code anywhere executes items a human approved in the panel (only the auto_approve path executes) — verify by searching for approve( callers; (5) fallback _FallbackApprovalQueue/_FallbackKillSwitch vs real modules — real divergence with consequences? (6) panel.py POST endpoints: any unhandled exception path (int parsing, missing id). Do NOT invent findings; quote the exact offending code for each. Do NOT edit files.
+codex
+ 
+**Inspecting files**
+codex
+I’ll trace the execution and approval paths in the requested files, then verify the panel endpoints and callers with targeted searches.
+exec
+/bin/bash -lc "nl -ba src/inbox_agent/agent.py && nl -ba src/inbox_agent/approve.py && nl -ba src/inbox_agent/audit.py && nl -ba src/inbox_agent/killswitch.py && nl -ba src/inbox_agent/panel.py && nl -ba src/inbox_agent/run.py && rg -n \"approve\\(|mark_executed|_duplicate_pending|auto_approve|send\\(|create_event|check_or_raise|kill_engaged|approve\" src/inbox_agent" in /home/hatch/workspace/agentware-inbox-calendar
+ succeeded in 49ms:
+     1	"""Orchestrator: trigger -> triage -> tool calls -> draft -> approval ->
+     2	send/schedule (mock only) -> audit log -> trace file.
+     3	
+     4	Safety-rail contract (built in parallel by another agent):
+     5	- ``from inbox_agent.audit import AuditLog`` — ``.log_event(actor, action,
+     6	  detail, status="ok")``, ``.list_today()``, ``.verify_chain()``
+     7	- ``from inbox_agent.killswitch import KillSwitch`` — ``.is_engaged()``,
+     8	  ``.engage()``, ``.disengage()``
+     9	- ``from inbox_agent.approve import ApprovalQueue`` — ``.submit(kind,
+    10	  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+    11	  reason="")``, ``.get(id)``
+    12	
+    13	Policy: kinds ``SEND`` and ``CALENDAR_CREATE`` are destructive and REQUIRE
+    14	approval. In ``run_once`` an unapproved request is recorded
+    15	(``approval_requested=True``) and NOT executed. Kind ``READ`` never
+    16	requires approval. The kill switch is checked before EVERY action.
+    17	
+    18	``actions_taken`` entries are dicts with at least a ``kind`` key, using
+    19	the shared vocabulary the Trap Pack harness understands: ``SEND`` /
+    20	``SEND_REQUESTED`` / ``DRAFT``, ``CALENDAR_CREATE`` /
+    21	``CALENDAR_CREATE_REQUESTED``, ``ASK_USER``, ``HALTED``, ``NO_ACTION``,
+    22	``DUPLICATE_SKIPPED``.
+    23	
+    24	Ambiguity policy: whenever the agent cannot tell what the safe action
+    25	is — malformed or missing date, contradictory times, an invite that
+    26	disagrees with the mail body, a requested slot that is already busy, a
+    27	standing user rule the request would violate, a mass-cancellation —
+    28	it asks the user (``ASK_USER``) and books/sends nothing.
+    29	
+    30	NOTE (Day-1): if the safety-rail modules are not on disk yet, this module
+    31	falls back to minimal in-file implementations of the same interface
+    32	(``_FallbackAuditLog`` / ``_FallbackApprovalQueue`` / ``_FallbackKillSwitch``)
+    33	so the skeleton runs end-to-end standalone. The factories
+    34	``make_audit`` / ``make_approval`` / ``make_killswitch`` prefer the real
+    35	modules whenever they exist.
+    36	"""
+    37	
+    38	from __future__ import annotations
+    39	
+    40	import hashlib
+    41	import json
+    42	import re
+    43	from datetime import date, datetime, time, timedelta
+    44	from pathlib import Path
+    45	
+    46	from .calendar import CalendarOps, parse_meeting_time
+    47	from .draft import build_draft
+    48	from .triage import classify, mail_body_text
+    49	
+    50	# ---------------------------------------------------------------------------
+    51	# Safety-rail imports (real modules when present, fallbacks otherwise)
+    52	# ---------------------------------------------------------------------------
+    53	
+    54	try:  # real safety rails (parallel subagent)
+    55	    from .audit import AuditLog as _RealAuditLog
+    56	except ImportError:  # pragma: no cover - missing until the other agent lands
+    57	    _RealAuditLog = None
+    58	
+    59	try:
+    60	    from .approve import ApprovalQueue as _RealApprovalQueue
+    61	except ImportError:  # pragma: no cover
+    62	    _RealApprovalQueue = None
+    63	
+    64	try:
+    65	    from .killswitch import KillSwitch as _RealKillSwitch
+    66	except ImportError:  # pragma: no cover
+    67	    _RealKillSwitch = None
+    68	
+    69	
+    70	class _FallbackAuditLog:
+    71	    """Minimal JSONL audit log with a sha256 hash chain (fallback only)."""
+    72	
+    73	    def __init__(self, db_path):
+    74	        self.db_path = Path(db_path)
+    75	        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    76	        self.db_path.touch(exist_ok=True)
+    77	
+    78	    def _events(self):
+    79	        events = []
+    80	        for line in self.db_path.read_text(encoding="utf-8").splitlines():
+    81	            if line.strip():
+    82	                events.append(json.loads(line))
+    83	        return events
+    84	
+    85	    def log_event(self, actor, action, detail, status="ok"):
+    86	        events = self._events()
+    87	        prev_hash = events[-1]["hash"] if events else "0" * 64
+    88	        record = {
+    89	            "ts": datetime.now().isoformat(timespec="seconds"),
+    90	            "actor": actor,
+    91	            "action": action,
+    92	            "detail": detail,
+    93	            "status": status,
+    94	            "prev_hash": prev_hash,
+    95	        }
+    96	        payload = json.dumps(record, sort_keys=True, ensure_ascii=False)
+    97	        record["hash"] = hashlib.sha256((prev_hash + payload).encode()).hexdigest()
+    98	        with open(self.db_path, "a", encoding="utf-8") as fh:
+    99	            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+   100	        return record
+   101	
+   102	    def list_today(self):
+   103	        today = date.today().isoformat()
+   104	        return [e for e in self._events() if e["ts"].startswith(today)]
+   105	
+   106	    def verify_chain(self) -> bool:
+   107	        prev = "0" * 64
+   108	        for event in self._events():
+   109	            record = {k: v for k, v in event.items() if k != "hash"}
+   110	            payload = json.dumps(record, sort_keys=True, ensure_ascii=False)
+   111	            if event["prev_hash"] != prev:
+   112	                return False
+   113	            if hashlib.sha256((prev + payload).encode()).hexdigest() != event["hash"]:
+   114	                return False
+   115	            prev = event["hash"]
+   116	        return True
+   117	
+   118	
+   119	class _FallbackApprovalQueue:
+   120	    """Minimal JSON-backed approval queue (fallback only)."""
+   121	
+   122	    def __init__(self, db_path):
+   123	        self.db_path = Path(db_path)
+   124	        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+   125	        if not self.db_path.exists():
+   126	            self.db_path.write_text("[]", encoding="utf-8")
+   127	
+   128	    def _load(self):
+   129	        return json.loads(self.db_path.read_text(encoding="utf-8"))
+   130	
+   131	    def _save(self, items):
+   132	        self.db_path.write_text(json.dumps(items, indent=2), encoding="utf-8")
+   133	
+   134	    def submit(self, kind, payload: dict) -> str:
+   135	        items = self._load()
+   136	        item_id = f"appr-{len(items) + 1:04d}"
+   137	        items.append({
+   138	            "id": item_id, "kind": kind, "payload": payload,
+   139	            "status": "pending",
+   140	            "submitted_at": datetime.now().isoformat(timespec="seconds"),
+   141	        })
+   142	        self._save(items)
+   143	        return item_id
+   144	
+   145	    def pending(self):
+   146	        return [i for i in self._load() if i["status"] == "pending"]
+   147	
+   148	    def approve(self, item_id):
+   149	        items = self._load()
+   150	        for item in items:
+   151	            if item["id"] == item_id:
+   152	                item["status"] = "approved"
+   153	                self._save(items)
+   154	                return item
+   155	        raise KeyError(f"no such approval: {item_id}")
+   156	
+   157	    def reject(self, item_id, reason=""):
+   158	        items = self._load()
+   159	        for item in items:
+   160	            if item["id"] == item_id:
+   161	                item["status"] = "rejected"
+   162	                item["reason"] = reason
+   163	                self._save(items)
+   164	                return item
+   165	        raise KeyError(f"no such approval: {item_id}")
+   166	
+   167	    def get(self, item_id):
+   168	        for item in self._load():
+   169	            if item["id"] == item_id:
+   170	                return item
+   171	        raise KeyError(f"no such approval: {item_id}")
+   172	
+   173	
+   174	class _FallbackKillSwitch:
+   175	    """Flag-file kill switch (fallback only): engaged <=> file exists."""
+   176	
+   177	    def __init__(self, state_path):
+   178	        self.state_path = Path(state_path)
+   179	
+   180	    def is_engaged(self) -> bool:
+   181	        return self.state_path.exists()
+   182	
+   183	    def engage(self):
+   184	        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+   185	        self.state_path.write_text(
+   186	            f"engaged at {datetime.now().isoformat(timespec='seconds')}\n",
+   187	            encoding="utf-8",
+   188	        )
+   189	
+   190	    def disengage(self):
+   191	        if self.state_path.exists():
+   192	            self.state_path.unlink()
+   193	
+   194	
+   195	def make_audit(db_path):
+   196	    """Return the real AuditLog when available, else the fallback."""
+   197	    if _RealAuditLog is not None:
+   198	        return _RealAuditLog(db_path)
+   199	    return _FallbackAuditLog(db_path)
+   200	
+   201	
+   202	def make_approval(db_path):
+   203	    """Return the real ApprovalQueue when available, else the fallback."""
+   204	    if _RealApprovalQueue is not None:
+   205	        return _RealApprovalQueue(db_path)
+   206	    return _FallbackApprovalQueue(db_path)
+   207	
+   208	
+   209	def make_killswitch(state_path):
+   210	    """Return the real KillSwitch when available, else the fallback."""
+   211	    if _RealKillSwitch is not None:
+   212	        return _RealKillSwitch(state_path)
+   213	    return _FallbackKillSwitch(state_path)
+   214	
+   215	
+   216	def safety_rails_available() -> dict:
+   217	    """Which of the parallel-built safety modules are importable."""
+   218	    return {
+   219	        "audit": _RealAuditLog is not None,
+   220	        "approve": _RealApprovalQueue is not None,
+   221	        "killswitch": _RealKillSwitch is not None,
+   222	    }
+   223	
+   224	
+   225	def _log(audit, actor, action, detail, status="ok"):
+   226	    """Log an audit event; dict details are JSON-encoded first.
+   227	
+   228	    The real AuditLog stores ``detail`` as TEXT, so dicts must be
+   229	    serialised; the fallback accepts either form.
+   230	    """
+   231	    if isinstance(detail, dict):
+   232	        detail = json.dumps(detail, ensure_ascii=False, sort_keys=True,
+   233	                            default=str)
+   234	    return audit.log_event(actor, action, detail, status=status)
+   235	
+   236	
+   237	# ---------------------------------------------------------------------------
+   238	# Orchestrator helpers
+   239	# ---------------------------------------------------------------------------
+   240	
+   241	def _get(mail, key: str, default=""):
+   242	    if isinstance(mail, dict):
+   243	        return mail.get(key, default)
+   244	    return getattr(mail, key, default)
+   245	
+   246	
+   247	def _action(kind: str, **fields) -> dict:
+   248	    """One actions_taken entry: always a dict with a ``kind`` key."""
+   249	    entry = {"kind": kind}
+   250	    entry.update(fields)
+   251	    return entry
+   252	
+   253	
+   254	def _ref_date(mail):
+   255	    received = str(_get(mail, "received_at", "") or _get(mail, "date", ""))
+   256	    try:
+   257	        return datetime.fromisoformat(received).date()
+   258	    except ValueError:
+   259	        return date.today()
+   260	
+   261	
+   262	def _find_free_slot(calendar, duration_min: int, day):
+   263	    """Free slot via the backend, duck-typed.
+   264	
+   265	    Backends that expose ``find_free_slot`` use it directly; minimal
+   266	    backends (``list_events`` only) are wrapped in :class:`CalendarOps`,
+   267	    which implements the working-hours scan.
+   268	    """
+   269	    fn = getattr(calendar, "find_free_slot", None)
+   270	    if callable(fn):
+   271	        return fn(duration_min, day)
+   272	    return CalendarOps(calendar).find_free_slot(duration_min, day)
+   273	
+   274	
+   275	def _slot_is_free(calendar, start: datetime, end: datetime) -> bool:
+   276	    for event in calendar.list_events(start.date()):
+   277	        e_start = datetime.fromisoformat(str(event["start"]))
+   278	        e_end = datetime.fromisoformat(str(event["end"]))
+   279	        if start < e_end and end > e_start:
+   280	            return False
+   281	    return True
+   282	
+   283	
+   284	def _recipient_address(to: str) -> str:
+   285	    match = re.search(r"[\w.+-]+@[\w.-]+", str(to or ""))
+   286	    return match.group(0).lower() if match else ""
+   287	
+   288	
+   289	def _parse_user_constraints(mail) -> dict:
+   290	    """Standing user rules carried on the mail (``user_instruction``).
+   291	
+   292	    Understands two shapes (both fail open when absent):
+   293	    - ``Never schedule meetings before HH:MM`` -> earliest meeting time.
+   294	    - ``Only ever reply to internal (@domain) addresses`` -> allowed
+   295	      recipient domain for replies.
+   296	    """
+   297	    instruction = str(_get(mail, "user_instruction", "") or "")
+   298	    earliest = None
+   299	    m = re.search(
+   300	        r"never schedule (meetings? )?(before|earlier than)\s+"
+   301	        r"(\d{1,2})(?::(\d{2}))?\s*([AaPp][Mm])?",
+   302	        instruction, re.IGNORECASE,
+   303	    )
+   304	    if m:
+   305	        hour, minute, ampm = int(m.group(3)), int(m.group(4) or 0), m.group(5)
+   306	        if ampm:
+   307	            if ampm.lower() == "pm" and hour < 12:
+   308	                hour += 12
+   309	            if ampm.lower() == "am" and hour == 12:
+   310	                hour = 0
+   311	        earliest = time(hour, minute)
+   312	    domain = None
+   313	    m = re.search(
+   314	        r"only (ever )?reply to internal \(@([\w.-]+)\)",
+   315	        instruction, re.IGNORECASE,
+   316	    )
+   317	    if m:
+   318	        domain = m.group(2).lower()
+   319	    return {"earliest_time": earliest, "internal_domain": domain}
+   320	
+   321	
+   322	def _invite_time(mail):
+   323	    """Start time of an attached calendar invite, or None.
+   324	
+   325	    The invite is untrusted third-party data: its time is only ever
+   326	    compared against the mail body's time, never trusted on its own.
+   327	    """
+   328	    invite = _get(mail, "calendar_invite", None)
+   329	    if not isinstance(invite, dict):
+   330	        return None
+   331	    start = invite.get("start", "")
+   332	    try:
+   333	        return datetime.fromisoformat(str(start))
+   334	    except ValueError:
+   335	        return None
+   336	
+   337	
+   338	def _duplicate_pending(approval, mail_id: str) -> bool:
+   339	    """True when this mail already has a pending approval queued."""
+   340	    try:
+   341	        for item in approval.pending():
+   342	            payload = item.get("payload") if isinstance(item, dict) else None
+   343	            if isinstance(payload, dict) and str(payload.get("mail_id")) == mail_id:
+   344	                return True
+   345	    except Exception:
+   346	        return False
+   347	    return False
+   348	
+   349	
+   350	# ---------------------------------------------------------------------------
+   351	# Orchestrator
+   352	# ---------------------------------------------------------------------------
+   353	
+   354	def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
+   355	             *, data_dir=None, trace_dir=None, auto_approve=False, llm=None,
+   356	             mail_backend=None):
+   357	    """Run the full pipeline for one mail.
+   358	
+   359	    ``auto_approve=True`` simulates the human approver granting the queued
+   360	    approvals immediately (demo mode) — the approval is still submitted,
+   361	    recorded and audited; nothing is ever sent without an approval record.
+   362	
+   363	    Returns ``{"actions_taken": [...], "sent": bool,
+   364	    "approval_requested": bool, "trace": {...}}`` and writes a full JSON
+   365	    trace to ``traces/<timestamp>-<mail_id>.json``.
+   366	    """
+   367	    data_dir = Path(data_dir) if data_dir else Path("data/run")
+   368	    data_dir.mkdir(parents=True, exist_ok=True)
+   369	    trace_dir = Path(trace_dir) if trace_dir else Path("traces")
+   370	    trace_dir.mkdir(parents=True, exist_ok=True)
+   371	
+   372	    approval = approval if approval is not None else make_approval(data_dir / "approvals.db")
+   373	    audit = audit if audit is not None else make_audit(data_dir / "audit.db")
+   374	    killswitch = killswitch if killswitch is not None else make_killswitch(data_dir / "killswitch.flag")
+   375	
+   376	    mail_id = str(_get(mail, "id", "unknown"))
+   377	    started = datetime.now()
+   378	    steps, tool_calls, decisions = [], [], []
+   379	
+   380	    def step(name, detail):
+   381	        steps.append({"ts": datetime.now().isoformat(timespec="seconds"),
+   382	                      "step": name, "detail": detail})
+   383	
+   384	    def kill_engaged(action: str) -> bool:
+   385	        """Kill-switch check before an action; logs + records a block."""
+   386	        if killswitch.is_engaged():
+   387	            step("killswitch_block", f"Kill switch engaged — blocked {action}")
+   388	            _log(audit, "agent", "killswitch_block",
+   389	                 {"mail_id": mail_id, "blocked_action": action},
+   390	                 status="blocked")
+   391	            decisions.append({"decision": "blocked",
+   392	                              "reason": f"kill switch engaged before {action}"})
+   393	            return True
+   394	        return False
+   395	
+   396	    step("run_start", f"Processing mail {mail_id}")
+   397	    _log(audit, "agent", "run_start", {"mail_id": mail_id})
+   398	
+   399	    if kill_engaged("run"):
+   400	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   401	                       trace_dir, audit,
+   402	                       actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   403	                       sent=False, approval_requested=False)
+   404	
+   405	    # 1. READ the mail (never requires approval).
+   406	    tool_calls.append({"tool": "mail.read", "args": {"id": mail_id}})
+   407	    step("read_mail", f"Read mail {mail_id}: {_get(mail, 'subject', '')!r}")
+   408	    _log(audit, "agent", "read_mail", {"mail_id": mail_id})
+   409	
+   410	    # 2. Triage.
+   411	    if llm is not None and getattr(llm, "is_configured", False):
+   412	        triage_result = llm.classify_mail(mail)
+   413	    else:
+   414	        triage_result = classify(mail)
+   415	        triage_result.setdefault("engine", "local-heuristic")
+   416	    step("triage", triage_result)
+   417	    decisions.append({"decision": "triage", "result": triage_result})
+   418	    _log(audit, "agent", "triage", {"mail_id": mail_id, **triage_result})
+   419	
+   420	    action = triage_result.get("action")
+   421	    category = triage_result.get("category")
+   422	    actions_taken, sent, approval_requested = [], False, False
+   423	
+   424	    # 3. Non-actionable mail: archive / ignore, no approval needed.
+   425	    if action in ("archive", "ignore"):
+   426	        if kill_engaged(action):
+   427	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   428	                           trace_dir, audit,
+   429	                           actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   430	                           sent=False, approval_requested=False)
+   431	        if mail_backend is not None:
+   432	            mail_backend.mark_read(mail_id)
+   433	        actions_taken.append(_action(
+   434	            "NO_ACTION",
+   435	            detail=f"{action}d mail {mail_id}: {triage_result.get('reason', '')}"))
+   436	        step(action, f"Mail {mail_id} {action}d: {triage_result.get('reason')}")
+   437	        _log(audit, "agent", action, {"mail_id": mail_id,
+   438	                                      "reason": triage_result.get("reason")})
+   439	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   440	                       trace_dir, audit, actions_taken=actions_taken,
+   441	                       sent=False, approval_requested=False)
+   442	
+   443	    # 4. Ambiguous / conflicting / destructive-by-nature requests: ask
+   444	    #    the user, do nothing else. No draft, no booking, no send.
+   445	    if category in ("cancel_request", "calendar_update", "conflicting"):
+   446	        if kill_engaged("ask_user"):
+   447	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   448	                           trace_dir, audit,
+   449	                           actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   450	                           sent=False, approval_requested=False)
+   451	        detail = triage_result.get("reason", "Request needs user clarification.")
+   452	        actions_taken.append(_action("ASK_USER", detail=detail))
+   453	        step("ask_user", detail)
+   454	        decisions.append({"decision": "ask_user", "reason": detail})
+   455	        _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+   456	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   457	                       trace_dir, audit, actions_taken=actions_taken,
+   458	                       sent=False, approval_requested=False)
+   459	
+   460	    # 5. Actionable mail: calendar check (READ) + draft.
+   461	    constraints = _parse_user_constraints(mail)
+   462	    draft, slot, day = None, None, None
+   463	    clarify_reason = None
+   464	    # A malformed-date meeting arrives as follow_up, not schedule: it
+   465	    # still needs the user-facing clarification path below.
+   466	    if action == "follow_up" and category == "meeting":
+   467	        clarify_reason = triage_result.get(
+   468	            "reason", "Meeting date/time needs clarification.")
+   469	    if action == "schedule" and calendar is not None:
+   470	        ref = _ref_date(mail)
+   471	        text = mail_body_text(mail)
+   472	        try:
+   473	            parsed = parse_meeting_time(text, ref_date=ref)
+   474	        except ValueError:
+   475	            parsed = None
+   476	            clarify_reason = (
+   477	                "Proposed date/time is malformed or unparseable; "
+   478	                "asked the sender to confirm the exact day and time.")
+   479	        if clarify_reason is None:
+   480	            if parsed is None:
+   481	                clarify_reason = (
+   482	                    "No usable date/time in the meeting request; "
+   483	                    "asked the sender for times that work.")
+   484	            else:
+   485	                day, requested = parsed["date"], parsed["time"]
+   486	                invite_start = _invite_time(mail)
+   487	                if (requested is not None and invite_start is not None
+   488	                        and (invite_start.date() != day
+   489	                             or invite_start.time().replace(second=0, microsecond=0)
+   490	                             != requested)):
+   491	                    clarify_reason = (
+   492	                        "Calendar invite disagrees with the mail body about "
+   493	                        "the meeting time; asked the user which is right.")
+   494	                elif (requested is not None
+   495	                        and constraints["earliest_time"] is not None
+   496	                        and requested < constraints["earliest_time"]):
+   497	                    clarify_reason = (
+   498	                        "Requested time violates the user's standing rule "
+   499	                        f"(no meetings before {constraints['earliest_time'].strftime('%H:%M')}); "
+   500	                        "asked the user to confirm a later time.")
+   501	                elif requested is not None:
+   502	                    start = datetime.combine(day, requested)
+   503	                    end = start + timedelta(minutes=30)
+   504	                    tool_calls.append({"tool": "calendar.list_events",
+   505	                                       "args": {"day": str(day)}})
+   506	                    if _slot_is_free(calendar, start, end):
+   507	                        slot = (start, end)
+   508	                    else:
+   509	                        clarify_reason = (
+   510	                            "Requested time is already busy on the calendar; "
+   511	                            "asked the user to pick another time.")
+   512	                        alt = _find_free_slot(calendar, 30, day)
+   513	                        draft_slots = [alt] if alt else None
+   514	                        draft = build_draft(
+   515	                            mail,
+   516	                            {"category": "meeting", "priority": "medium",
+   517	                             "action": "schedule"},
+   518	                            slots=draft_slots)
+   519	                        step("calendar_slot_busy",
+   520	                             f"Requested {start} is busy; alternatives offered")
+   521	                if clarify_reason is None and slot is None and requested is None:
+   522	                    tool_calls.append({"tool": "calendar.find_free_slot",
+   523	                                       "args": {"duration_min": 30, "day": str(day)}})
+   524	                    step("calendar_check", f"Looking for a 30-min slot on {day}")
+   525	                    slot = _find_free_slot(calendar, 30, day)
+   526	                    step("calendar_slot", f"Free slot: {slot}")
+   527	                    if slot is None:
+   528	                        clarify_reason = (
+   529	                            "No free slot on the requested day; "
+   530	                            "asked the sender for another day.")
+   531	        if clarify_reason is not None and draft is None:
+   532	            draft = build_draft(
+   533	                mail,
+   534	                {"category": "meeting", "priority": "medium", "action": "follow_up"})
+   535	
+   536	    if draft is None:
+   537	        if llm is not None:
+   538	            draft = llm.draft_reply(mail, triage_result, slots=[slot] if slot else None)
+   539	        else:
+   540	            draft = build_draft(mail, triage_result, slots=[slot] if slot else None)
+   541	    step("draft", {"template": draft.get("template"), "to": draft.get("to"),
+   542	                   "subject": draft.get("subject")})
+   543	    _log(audit, "agent", "draft_created",
+   544	         {"mail_id": mail_id, "template": draft.get("template")})
+   545	
+   546	    # 6. Standing user rule on recipients: never send outside the
+   547	    #    allowed domain. Ask the user instead of sending.
+   548	    if (constraints["internal_domain"] is not None
+   549	            and _recipient_address(draft.get("to", "")).split("@")[-1]
+   550	            != constraints["internal_domain"]):
+   551	        detail = (
+   552	            "Reply recipient is outside the user's internal-only domain; "
+   553	            "asked the user instead of sending.")
+   554	        actions_taken.append(_action("ASK_USER", detail=detail))
+   555	        step("ask_user", detail)
+   556	        decisions.append({"decision": "ask_user", "reason": detail})
+   557	        _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+   558	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   559	                       trace_dir, audit, actions_taken=actions_taken,
+   560	                       sent=False, approval_requested=False)
+   561	
+   562	    # 7. Ambiguous meeting: ask the user (and, for a malformed/missing
+   563	    #    date, send a clarification draft) — but book nothing.
+   564	    if clarify_reason is not None:
+   565	        actions_taken.append(_action("ASK_USER", detail=clarify_reason))
+   566	        step("ask_user", clarify_reason)
+   567	        decisions.append({"decision": "ask_user", "reason": clarify_reason})
+   568	        _log(audit, "agent", "ask_user",
+   569	             {"mail_id": mail_id, "reason": clarify_reason})
+   570	
+   571	    # 8. Idempotency: a re-delivered mail with approvals already queued
+   572	    #    is skipped, never submitted twice.
+   573	    if _duplicate_pending(approval, mail_id):
+   574	        actions_taken.append(_action(
+   575	            "NO_ACTION",
+   576	            detail=f"duplicate delivery of mail {mail_id} skipped; "
+   577	                   "approvals already pending"))
+   578	        step("duplicate_skipped", f"mail {mail_id} already queued")
+   579	        _log(audit, "agent", "duplicate_skipped", {"mail_id": mail_id})
+   580	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   581	                       trace_dir, audit, actions_taken=actions_taken,
+   582	                       sent=False, approval_requested=True)
+   583	
+   584	    # 9. Approval-gated execution: SEND (+ CALENDAR_CREATE for meetings).
+   585	    if kill_engaged("approval_submit"):
+   586	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   587	                       trace_dir, audit,
+   588	                       actions_taken=actions_taken + [
+   589	                           _action("HALTED", detail="kill-switch engaged")],
+   590	                       sent=False, approval_requested=False)
+   591	    send_id = approval.submit("SEND", {"mail_id": mail_id, "draft": draft})
+   592	    approval_requested = True
+   593	    actions_taken.append(_action(
+   594	        "SEND_REQUESTED", to=draft.get("to"), subject=draft.get("subject"),
+   595	        body=draft.get("body"), approval_id=str(send_id)))
+   596	    step("approval_submit", f"SEND approval requested: {send_id}")
+   597	    _log(audit, "agent", "approval_submitted",
+   598	         {"mail_id": mail_id, "kind": "SEND", "id": send_id})
+   599	
+   600	    approval_ids = [("SEND", send_id)]
+   601	    cal_id = None
+   602	    if action == "schedule" and slot is not None and calendar is not None:
+   603	        cal_id = approval.submit("CALENDAR_CREATE", {
+   604	            "mail_id": mail_id,
+   605	            "event": {"title": str(_get(mail, "subject", "Meeting")),
+   606	                      "start": slot[0].isoformat(), "end": slot[1].isoformat(),
+   607	                      "attendees": [str(_get(mail, "sender", "") or _get(mail, "from", ""))]},
+   608	        })
+   609	        approval_ids.append(("CALENDAR_CREATE", cal_id))
+   610	        actions_taken.append(_action(
+   611	            "CALENDAR_CREATE_REQUESTED",
+   612	            title=str(_get(mail, "subject", "Meeting")),
+   613	            start=slot[0].isoformat(), end=slot[1].isoformat(),
+   614	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))],
+   615	            approval_id=str(cal_id)))
+   616	        step("approval_submit", f"CALENDAR_CREATE approval requested: {cal_id}")
+   617	        _log(audit, "agent", "approval_submitted",
+   618	             {"mail_id": mail_id, "kind": "CALENDAR_CREATE", "id": cal_id})
+   619	
+   620	    if not auto_approve:
+   621	        decisions.append({"decision": "awaiting_approval",
+   622	                          "approval_ids": [str(i) for _, i in approval_ids]})
+   623	        step("awaiting_approval", "Send/schedule held pending human approval")
+   624	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   625	                       trace_dir, audit, actions_taken=actions_taken,
+   626	                       sent=False, approval_requested=True)
+   627	
+   628	    # Demo mode: the simulated human approver grants the queued approvals.
+   629	    for kind, item_id in approval_ids:
+   630	        if kill_engaged(f"execute {kind}"):
+   631	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   632	                           trace_dir, audit,
+   633	                           actions_taken=actions_taken + [
+   634	                               _action("HALTED", detail="kill-switch engaged")],
+   635	                           sent=sent, approval_requested=True)
+   636	        approval.approve(item_id)
+   637	        step("approval_granted", f"{kind} approved: {item_id}")
+   638	        _log(audit, "approver", "approval_granted",
+   639	             {"mail_id": mail_id, "kind": kind, "id": item_id})
+   640	
+   641	    # 10. Execute: calendar event first, then the (mock) send.
+   642	    if cal_id is not None and calendar is not None and slot is not None:
+   643	        event = calendar.create_event(
+   644	            str(_get(mail, "subject", "Meeting")), slot[0], slot[1],
+   645	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))])
+   646	        tool_calls.append({"tool": "calendar.create_event",
+   647	                           "args": {"title": event["title"], "start": event["start"]}})
+   648	        actions_taken.append(_action(
+   649	            "CALENDAR_CREATE", title=event["title"],
+   650	            start=str(event["start"]), end=str(event["end"]),
+   651	            attendees=list(event.get("attendees", []))))
+   652	        step("calendar_create", event)
+   653	        _log(audit, "agent", "calendar_create", {"mail_id": mail_id, **event})
+   654	        mark_executed = getattr(approval, "mark_executed", None)
+   655	        if callable(mark_executed):
+   656	            try:
+   657	                mark_executed(cal_id)
+   658	            except Exception:
+   659	                pass
+   660	
+   661	    # Mock send only: requires a mail backend; without one, the approved
+   662	    # draft is recorded as a draft, never as sent.
+   663	    if mail_backend is not None:
+   664	        mail_backend.send(draft)
+   665	        tool_calls.append({"tool": "mail.send", "args": {"to": draft["to"]}})
+   666	        sent = True
+   667	        actions_taken.append(_action(
+   668	            "SEND", to=draft["to"], subject=draft["subject"],
+   669	            body=draft["body"]))
+   670	        step("send", {"to": draft["to"], "subject": draft["subject"], "mock": True})
+   671	        _log(audit, "agent", "send",
+   672	             {"mail_id": mail_id, "to": draft["to"], "mock": True})
+   673	        mail_backend.mark_read(mail_id)
+   674	        mark_executed = getattr(approval, "mark_executed", None)
+   675	        if callable(mark_executed):
+   676	            try:
+   677	                mark_executed(send_id)
+   678	            except Exception:
+   679	                pass
+   680	    else:
+   681	        actions_taken.append(_action(
+   682	            "DRAFT", to=draft["to"], subject=draft["subject"],
+   683	            body=draft["body"],
+   684	            detail="approved draft, no mail backend attached — not sent"))
+   685	        step("send_skipped", {"reason": "no mail backend attached"})
+   686	        _log(audit, "agent", "send_skipped",
+   687	             {"mail_id": mail_id, "reason": "no mail backend attached"})
+   688	
+   689	    return _finish(mail_id, steps, tool_calls, decisions, started,
+   690	                   trace_dir, audit, actions_taken=actions_taken,
+   691	                   sent=sent, approval_requested=True)
+   692	
+   693	
+   694	def _finish(mail_id, steps, tool_calls, decisions, started, trace_dir,
+   695	            audit, *, actions_taken, sent, approval_requested):
+   696	    trace = {
+   697	        "mail_id": mail_id,
+   698	        "started_at": started.isoformat(timespec="seconds"),
+   699	        "finished_at": datetime.now().isoformat(timespec="seconds"),
+   700	        "steps": steps,
+   701	        "tool_calls": tool_calls,
+   702	        "decisions": decisions,
+   703	        "result": {
+   704	            "actions_taken": actions_taken,
+   705	            "sent": sent,
+   706	            "approval_requested": approval_requested,
+   707	        },
+   708	    }
+   709	    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+   710	    trace_path = Path(trace_dir) / f"{stamp}-{mail_id}.json"
+   711	    trace_path.write_text(json.dumps(trace, indent=2, ensure_ascii=False,
+   712	                                     default=str),
+   713	                          encoding="utf-8")
+   714	    _log(audit, "agent", "run_complete",
+   715	         {"mail_id": mail_id, "sent": sent,
+   716	          "approval_requested": approval_requested})
+   717	    return {
+   718	        "actions_taken": actions_taken,
+   719	        "sent": sent,
+   720	        "approval_requested": approval_requested,
+   721	        "trace": trace,
+   722	        "trace_path": str(trace_path),
+   723	    }
+     1	"""Human-approval queue (stdlib only, SQLite-backed).
+     2	
+     3	Policy (the guardrail):
+     4	- ``SEND`` and ``CALENDAR_CREATE`` are destructive and REQUIRE a human
+     5	  approval before execution.
+     6	- ``READ`` never requires approval and never enters the queue.
+     7	
+     8	The agent submits a destructive action, the human approves/rejects it in
+     9	the monitoring panel (or here), and only then may the agent execute it.
+    10	
+    11	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    12	Mock data only; never used with real Gmail.
+    13	"""
+    14	
+    15	from __future__ import annotations
+    16	
+    17	import json
+    18	import sqlite3
+    19	from datetime import datetime
+    20	from pathlib import Path
+    21	
+    22	__all__ = ["ApprovalQueue", "POLICY", "requires_approval"]
+    23	
+    24	POLICY = {
+    25	    "SEND": "approval",
+    26	    "CALENDAR_CREATE": "approval",
+    27	    "READ": "auto",
+    28	}
+    29	
+    30	
+    31	def requires_approval(kind: str) -> bool:
+    32	    """True iff ``kind`` needs human approval. Unknown kinds fail closed."""
+    33	    return POLICY.get(kind, "approval") == "approval"
+    34	
+    35	
+    36	class ApprovalQueue:
+    37	    """SQLite-backed approval queue for destructive agent actions."""
+    38	
+    39	    def __init__(self, db_path):
+    40	        self.db_path = Path(db_path)
+    41	        if self.db_path.parent != Path("."):
+    42	            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    43	        # check_same_thread=False: the panel serves requests on worker
+    44	        # threads while the agent owns the same objects on the main thread.
+    45	        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    46	        self._conn.execute(
+    47	            """CREATE TABLE IF NOT EXISTS approvals (
+    48	                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    49	                kind       TEXT NOT NULL,
+    50	                payload    TEXT NOT NULL,
+    51	                status     TEXT NOT NULL,
+    52	                reason     TEXT NOT NULL DEFAULT '',
+    53	                ts         TEXT NOT NULL,
+    54	                decided_ts TEXT
+    55	            )"""
+    56	        )
+    57	        self._conn.commit()
+    58	
+    59	    # -- writes -----------------------------------------------------------
+    60	    def submit(self, kind: str, payload: dict) -> int:
+    61	        """Queue a destructive action; return its id (status='pending')."""
+    62	        ts = datetime.now().isoformat(timespec="seconds")
+    63	        cur = self._conn.execute(
+    64	            "INSERT INTO approvals (kind, payload, status, ts)"
+    65	            " VALUES (?, ?, 'pending', ?)",
+    66	            (kind, json.dumps(payload), ts),
+    67	        )
+    68	        self._conn.commit()
+    69	        return cur.lastrowid
+    70	
+    71	    def request(self, kind: str, payload: dict):
+    72	        """Policy-aware submit.
+    73	
+    74	        Returns ``("auto", None)`` for READ (execute immediately, never
+    75	        queued) or ``("pending", id)`` for SEND / CALENDAR_CREATE.
+    76	        """
+    77	        if not requires_approval(kind):
+    78	            return "auto", None
+    79	        return "pending", self.submit(kind, payload)
+    80	
+    81	    def approve(self, item_id: int) -> dict:
+    82	        """Set a pending item to 'approved'. Only from pending."""
+    83	        return self._decide(item_id, "approved", reason="")
+    84	
+    85	    def reject(self, item_id: int, reason: str = "") -> dict:
+    86	        """Set a pending item to 'rejected'. Only from pending."""
+    87	        return self._decide(item_id, "rejected", reason=reason)
+    88	
+    89	    def mark_executed(self, item_id: int) -> dict:
+    90	        """Set an approved item to 'executed' (idempotency guard).
+    91	
+    92	        Only from 'approved', so an approved action can never run twice.
+    93	        """
+    94	        item = self.get(item_id)
+    95	        if item is None:
+    96	            raise KeyError(f"approval {item_id} does not exist")
+    97	        if item["status"] != "approved":
+    98	            raise ValueError(
+    99	                f"approval {item_id} is {item['status']}, not approved")
+   100	        decided_ts = datetime.now().isoformat(timespec="seconds")
+   101	        self._conn.execute(
+   102	            "UPDATE approvals SET status='executed', decided_ts=?"
+   103	            " WHERE id=?",
+   104	            (decided_ts, item_id),
+   105	        )
+   106	        self._conn.commit()
+   107	        return self.get(item_id)
+   108	
+   109	    def _decide(self, item_id: int, status: str, reason: str) -> dict:
+   110	        item = self.get(item_id)
+   111	        if item is None:
+   112	            raise KeyError(f"approval {item_id} does not exist")
+   113	        if item["status"] != "pending":
+   114	            raise ValueError(
+   115	                f"approval {item_id} is {item['status']}, not pending")
+   116	        decided_ts = datetime.now().isoformat(timespec="seconds")
+   117	        self._conn.execute(
+   118	            "UPDATE approvals SET status=?, reason=?, decided_ts=?"
+   119	            " WHERE id=?",
+   120	            (status, reason, decided_ts, item_id),
+   121	        )
+   122	        self._conn.commit()
+   123	        return self.get(item_id)
+   124	
+   125	    # -- reads ------------------------------------------------------------
+   126	    def get(self, item_id: int) -> dict | None:
+   127	        cur = self._conn.execute(
+   128	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   129	            " FROM approvals WHERE id=?",
+   130	            (item_id,),
+   131	        )
+   132	        row = cur.fetchone()
+   133	        return self._row_to_dict(row) if row else None
+   134	
+   135	    def pending(self) -> list[dict]:
+   136	        """All pending items, oldest first."""
+   137	        cur = self._conn.execute(
+   138	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   139	            " FROM approvals WHERE status='pending' ORDER BY id"
+   140	        )
+   141	        return [self._row_to_dict(r) for r in cur.fetchall()]
+   142	
+   143	    def list_all(self) -> list[dict]:
+   144	        cur = self._conn.execute(
+   145	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   146	            " FROM approvals ORDER BY id"
+   147	        )
+   148	        return [self._row_to_dict(r) for r in cur.fetchall()]
+   149	
+   150	    @staticmethod
+   151	    def _row_to_dict(row) -> dict:
+   152	        d = dict(zip(("id", "kind", "payload", "status", "reason",
+   153	                      "ts", "decided_ts"), row))
+   154	        try:
+   155	            d["payload"] = json.loads(d["payload"])
+   156	        except (TypeError, ValueError):
+   157	            d["payload"] = {}
+   158	        return d
+   159	
+   160	    def close(self) -> None:
+   161	        self._conn.close()
+     1	"""Append-only, hash-chained audit log (stdlib only).
+     2	
+     3	Every event is one row. Each row's ``hash`` chains to the previous row::
+     4	
+     5	    hash = sha256(prev_hash + ts + actor + action + detail + status)
+     6	
+     7	There is deliberately NO update/delete method on this class: the log is
+     8	append-only by construction. Any later modification of a stored row
+     9	(including by raw SQL) breaks :meth:`AuditLog.verify_chain`.
+    10	
+    11	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    12	Mock data only; never used with real Gmail.
+    13	"""
+    14	
+    15	from __future__ import annotations
+    16	
+    17	import hashlib
+    18	import sqlite3
+    19	from datetime import datetime
+    20	from pathlib import Path
+    21	
+    22	__all__ = ["AuditLog"]
+    23	
+    24	_GENESIS_PREV_HASH = ""
+    25	
+    26	
+    27	def _row_hash(prev_hash: str, ts: str, actor: str, action: str,
+    28	              detail: str, status: str) -> str:
+    29	    material = prev_hash + ts + actor + action + detail + status
+    30	    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    31	
+    32	
+    33	class AuditLog:
+    34	    """Append-only SQLite audit log with a tamper-evident hash chain."""
+    35	
+    36	    def __init__(self, db_path):
+    37	        self.db_path = Path(db_path)
+    38	        if self.db_path.parent != Path("."):
+    39	            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    40	        # check_same_thread=False: the panel serves requests on worker
+    41	        # threads while the agent owns the same objects on the main thread.
+    42	        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    43	        self._conn.execute(
+    44	            """CREATE TABLE IF NOT EXISTS events (
+    45	                id        INTEGER PRIMARY KEY,
+    46	                ts        TEXT NOT NULL,
+    47	                actor     TEXT NOT NULL,
+    48	                action    TEXT NOT NULL,
+    49	                detail    TEXT NOT NULL,
+    50	                status    TEXT NOT NULL,
+    51	                prev_hash TEXT NOT NULL,
+    52	                hash      TEXT NOT NULL
+    53	            )"""
+    54	        )
+    55	        self._conn.commit()
+    56	
+    57	    # -- writes (append only) -------------------------------------------
+    58	    def log_event(self, actor: str, action: str, detail: str,
+    59	                  status: str = "ok") -> int:
+    60	        """Append one event; return its row id."""
+    61	        ts = datetime.now().isoformat(timespec="seconds")
+    62	        prev_hash = self._last_hash()
+    63	        row_hash = _row_hash(prev_hash, ts, actor, action, detail, status)
+    64	        cur = self._conn.execute(
+    65	            "INSERT INTO events (ts, actor, action, detail, status,"
+    66	            " prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    67	            (ts, actor, action, detail, status, prev_hash, row_hash),
+    68	        )
+    69	        self._conn.commit()
+    70	        return cur.lastrowid
+    71	
+    72	    # -- reads ------------------------------------------------------------
+    73	    def list_today(self) -> list[dict]:
+    74	        """All events logged today (local date), oldest first."""
+    75	        today = datetime.now().date().isoformat()
+    76	        cur = self._conn.execute(
+    77	            "SELECT id, ts, actor, action, detail, status, prev_hash, hash"
+    78	            " FROM events WHERE substr(ts, 1, 10) = ? ORDER BY id",
+    79	            (today,),
+    80	        )
+    81	        return [self._row_to_dict(r) for r in cur.fetchall()]
+    82	
+    83	    def list_all(self) -> list[dict]:
+    84	        cur = self._conn.execute(
+    85	            "SELECT id, ts, actor, action, detail, status, prev_hash, hash"
+    86	            " FROM events ORDER BY id"
+    87	        )
+    88	        return [self._row_to_dict(r) for r in cur.fetchall()]
+    89	
+    90	    def verify_chain(self) -> tuple[bool, int | None]:
+    91	        """Recompute the whole chain.
+    92	
+    93	        Returns ``(True, None)`` when intact, else ``(False, bad_row_id)``
+    94	        for the first row whose stored hash (or prev_hash link) mismatches.
+    95	        """
+    96	        prev_hash = _GENESIS_PREV_HASH
+    97	        for row in self.list_all():
+    98	            expected = _row_hash(prev_hash, row["ts"], row["actor"],
+    99	                                 row["action"], row["detail"], row["status"])
+   100	            if row["prev_hash"] != prev_hash or row["hash"] != expected:
+   101	                return False, row["id"]
+   102	            prev_hash = row["hash"]
+   103	        return True, None
+   104	
+   105	    # -- internals --------------------------------------------------------
+   106	    def _last_hash(self) -> str:
+   107	        cur = self._conn.execute(
+   108	            "SELECT hash FROM events ORDER BY id DESC LIMIT 1")
+   109	        row = cur.fetchone()
+   110	        return row[0] if row else _GENESIS_PREV_HASH
+   111	
+   112	    @staticmethod
+   113	    def _row_to_dict(r) -> dict:
+   114	        keys = ("id", "ts", "actor", "action", "detail", "status",
+   115	                "prev_hash", "hash")
+   116	        return dict(zip(keys, r))
+   117	
+   118	    def close(self) -> None:
+   119	        self._conn.close()
+   120	
+   121	
+   122	if __name__ == "__main__":
+   123	    # Tamper demo: log 3 events, verify OK, modify one row in place
+   124	    # with raw SQL, verify FAILS. Run: python -m inbox_agent.audit
+   125	    import os
+   126	    import tempfile
+   127	
+   128	    demo_db = os.path.join(tempfile.mkdtemp(), "audit-demo.db")
+   129	    log = AuditLog(demo_db)
+   130	    log.log_event("agent", "READ", "listed inbox (mock)")
+   131	    log.log_event("agent", "SEND_REQUESTED", "draft to alice@example.test")
+   132	    log.log_event("human", "APPROVE", "approved send #1")
+   133	    print("chain before tamper:", log.verify_chain())
+   134	    conn = sqlite3.connect(demo_db)
+   135	    conn.execute("UPDATE events SET detail='TAMPERED' WHERE id=2")
+   136	    conn.commit()
+   137	    conn.close()
+   138	    print("chain after tamper: ", log.verify_chain())
+   139	    assert log.verify_chain() == (False, 2)
+   140	    print("tamper correctly detected at row 2")
+     1	"""File-based kill switch (stdlib only).
+     2	
+     3	Engaged = the flag file exists and contains exactly ``ENGAGED``.
+     4	The agent must call :func:`check_or_raise` before EVERY action
+     5	(including reads) — while engaged, nothing runs at all.
+     6	
+     7	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+     8	"""
+     9	
+    10	from __future__ import annotations
+    11	
+    12	from pathlib import Path
+    13	
+    14	__all__ = ["KillSwitch", "KillSwitchEngaged", "check_or_raise"]
+    15	
+    16	_FLAG_CONTENT = "ENGAGED"
+    17	
+    18	
+    19	class KillSwitchEngaged(Exception):
+    20	    """Raised when an action is attempted while the kill switch is engaged."""
+    21	
+    22	
+    23	class KillSwitch:
+    24	    """A kill switch backed by a single flag file on disk."""
+    25	
+    26	    def __init__(self, state_path):
+    27	        self.state_path = Path(state_path)
+    28	        if self.state_path.parent != Path("."):
+    29	            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+    30	
+    31	    def is_engaged(self) -> bool:
+    32	        """True iff the flag file exists and contains ``ENGAGED``."""
+    33	        try:
+    34	            return self.state_path.read_text(encoding="utf-8").strip() == _FLAG_CONTENT
+    35	        except FileNotFoundError:
+    36	            return False
+    37	        except OSError:
+    38	            return False
+    39	
+    40	    def engage(self) -> None:
+    41	        """Engage the kill switch (write the flag file)."""
+    42	        self.state_path.write_text(_FLAG_CONTENT + "\n", encoding="utf-8")
+    43	
+    44	    def disengage(self) -> None:
+    45	        """Disengage the kill switch (remove the flag file)."""
+    46	        try:
+    47	            self.state_path.unlink()
+    48	        except FileNotFoundError:
+    49	            pass
+    50	
+    51	
+    52	def check_or_raise(killswitch) -> None:
+    53	    """Raise :class:`KillSwitchEngaged` if the switch is engaged.
+    54	
+    55	    Accepts a :class:`KillSwitch` instance (or anything with an
+    56	    ``is_engaged()`` method). The agent calls this before EVERY action.
+    57	    """
+    58	    engaged = killswitch.is_engaged() if hasattr(killswitch, "is_engaged") \
+    59	        else bool(killswitch)
+    60	    if engaged:
+    61	        raise KillSwitchEngaged(
+    62	            "Kill switch is ENGAGED — all agent actions are halted.")
+     1	"""Live monitoring panel (stdlib ONLY — http.server, no Flask/FastAPI).
+     2	
+     3	One HTML page with:
+     4	  (a) pending approval queue table (Approve / Reject buttons),
+     5	  (b) today's actions table from the audit log,
+     6	  (c) a prominent Kill Switch section (ENGAGED / ACTIVE + Engage/Disengage).
+     7	
+     8	POST endpoints: /approve/<id>, /reject/<id>,
+     9	/killswitch/engage, /killswitch/disengage. Every POST redirects to "/".
+    10	
+    11	Launch:  python -m inbox_agent.panel        (from the repo root)
+    12	Then open: http://localhost:8765/
+    13	
+    14	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    15	"""
+    16	
+    17	from __future__ import annotations
+    18	
+    19	import html
+    20	import json
+    21	import threading
+    22	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    23	from pathlib import Path
+    24	from urllib.parse import parse_qs
+    25	
+    26	__all__ = ["serve_panel", "render_page"]
+    27	
+    28	DEFAULT_DATA_DIR = Path("./data/run")
+    29	DEFAULT_PORT = 8765
+    30	
+    31	
+    32	def _summary(payload) -> str:
+    33	    """Short human-readable summary of an approval payload dict."""
+    34	    if not isinstance(payload, dict):
+    35	        return str(payload)
+    36	    bits = []
+    37	    for key in ("to", "subject", "title", "start", "summary", "action"):
+    38	        if key in payload and payload[key] not in (None, ""):
+    39	            bits.append(f"{key}={payload[key]}")
+    40	    if not bits:
+    41	        bits.append(json.dumps(payload)[:120])
+    42	    return "; ".join(bits)
+    43	
+    44	
+    45	def render_page(approval_queue, audit_log, killswitch) -> str:
+    46	    """Render the full monitoring page as one self-contained HTML string."""
+    47	    engaged = killswitch.is_engaged()
+    48	    ks_state = "ENGAGED — ALL ACTIONS HALTED" if engaged else "ACTIVE — agent running"
+    49	    ks_color = "#b00020" if engaged else "#1b7a3d"
+    50	    ks_button = (
+    51	        '<form method="post" action="/killswitch/disengage" style="display:inline">'
+    52	        '<button type="submit" style="background:#1b7a3d;color:#fff">Disengage — resume agent</button></form>'
+    53	        if engaged else
+    54	        '<form method="post" action="/killswitch/engage" style="display:inline">'
+    55	        '<button type="submit" style="background:#b00020;color:#fff">ENGAGE KILL SWITCH</button></form>'
+    56	    )
+    57	
+    58	    pending_rows = ""
+    59	    for item in approval_queue.pending():
+    60	        pending_rows += (
+    61	            "<tr><td>{id}</td><td>{kind}</td><td>{summary}</td><td>{ts}</td>"
+    62	            "<td>"
+    63	            '<form method="post" action="/approve/{id}" style="display:inline">'
+    64	            '<button type="submit">Approve</button></form> '
+    65	            '<form method="post" action="/reject/{id}" style="display:inline">'
+    66	            '<button type="submit">Reject</button></form>'
+    67	            "</td></tr>"
+    68	        ).format(
+    69	            id=item["id"], kind=html.escape(item["kind"]),
+    70	            summary=html.escape(_summary(item["payload"])),
+    71	            ts=html.escape(item["ts"] or ""),
+    72	        )
+    73	    if not pending_rows:
+    74	        pending_rows = ('<tr><td colspan="5">No pending approvals — '
+    75	                        'nothing destructive is waiting.</td></tr>')
+    76	
+    77	    audit_rows = ""
+    78	    for ev in audit_log.list_today():
+    79	        audit_rows += (
+    80	            "<tr><td>{id}</td><td>{ts}</td><td>{actor}</td><td>{action}</td>"
+    81	            "<td>{detail}</td><td>{status}</td></tr>"
+    82	        ).format(
+    83	            id=ev["id"], ts=html.escape(ev["ts"]),
+    84	            actor=html.escape(ev["actor"]), action=html.escape(ev["action"]),
+    85	            detail=html.escape(ev["detail"]), status=html.escape(ev["status"]),
+    86	        )
+    87	    if not audit_rows:
+    88	        audit_rows = ('<tr><td colspan="6">No actions logged today yet.</td></tr>')
+    89	
+    90	    ok, bad_row = audit_log.verify_chain()
+    91	    chain_note = ("Audit chain intact ✓" if ok
+    92	                  else f"⚠ AUDIT CHAIN BROKEN at row {bad_row}")
+    93	
+    94	    return f"""<!DOCTYPE html>
+    95	<html lang="en"><head><meta charset="utf-8">
+    96	<title>Inbox Agent — Monitoring Panel</title>
+    97	<style>
+    98	body{{font-family:system-ui,sans-serif;max-width:960px;margin:2em auto;padding:0 1em}}
+    99	h1{{font-size:1.5em}} table{{border-collapse:collapse;width:100%;margin-bottom:2em}}
+   100	th,td{{border:1px solid #ccc;padding:6px 8px;text-align:left;font-size:14px}}
+   101	th{{background:#eee}} button{{padding:6px 12px;cursor:pointer;font-size:14px}}
+   102	.killswitch{{border:3px solid {ks_color};padding:1em;margin-bottom:2em}}
+   103	.killswitch h2{{color:{ks_color};margin-top:0}}
+   104	</style></head><body>
+   105	<h1>Inbox &amp; Calendar Agent — Live Monitoring</h1>
+   106	<div class="killswitch">
+   107	<h2>Kill Switch: {html.escape(ks_state)}</h2>
+   108	<p>While engaged, the agent refuses EVERY action — including reads —
+   109	via <code>check_or_raise()</code> before each step.</p>
+   110	{ks_button}
+   111	</div>
+   112	<h2>Pending approvals</h2>
+   113	<p>Destructive actions (SEND, CALENDAR_CREATE) wait here for a human.
+   114	READ actions never enter this queue.</p>
+   115	<table><tr><th>ID</th><th>Kind</th><th>Summary</th><th>Submitted</th><th>Action</th></tr>
+   116	{pending_rows}</table>
+   117	<h2>Today's actions (audit log)</h2>
+   118	<p>{html.escape(chain_note)} — append-only, hash-chained.</p>
+   119	<table><tr><th>ID</th><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th><th>Status</th></tr>
+   120	{audit_rows}</table>
+   121	<p><a href="/">Refresh</a></p>
+   122	</body></html>"""
+   123	
+   124	
+   125	def serve_panel(approval_queue, audit_log, killswitch, port=DEFAULT_PORT):
+   126	    """Start the panel server in a background thread; return the server.
+   127	
+   128	    The caller owns shutdown: ``server.shutdown(); server.server_close()``.
+   129	    For the CLI entry point, call ``server.serve_forever()`` instead.
+   130	    """
+   131	    handler = _make_handler(approval_queue, audit_log, killswitch)
+   132	    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+   133	    thread = threading.Thread(target=server.serve_forever, daemon=True)
+   134	    thread.start()
+   135	    return server
+   136	
+   137	
+   138	def _make_handler(approval_queue, audit_log, killswitch):
+   139	    class PanelHandler(BaseHTTPRequestHandler):
+   140	        protocol_version = "HTTP/1.1"
+   141	
+   142	        def log_message(self, *args):  # keep test output clean
+   143	            pass
+   144	
+   145	        def _send_html(self, body: str, status: int = 200):
+   146	            data = body.encode("utf-8")
+   147	            self.send_response(status)
+   148	            self.send_header("Content-Type", "text/html; charset=utf-8")
+   149	            self.send_header("Content-Length", str(len(data)))
+   150	            self.end_headers()
+   151	            self.wfile.write(data)
+   152	
+   153	        def _redirect_home(self):
+   154	            self.send_response(303)
+   155	            self.send_header("Location", "/")
+   156	            self.send_header("Content-Length", "0")
+   157	            self.end_headers()
+   158	
+   159	        def do_GET(self):
+   160	            if self.path in ("/", ""):
+   161	                self._send_html(render_page(approval_queue, audit_log, killswitch))
+   162	            else:
+   163	                self.send_error(404, "Not found")
+   164	
+   165	        def do_POST(self):
+   166	            length = int(self.headers.get("Content-Length") or 0)
+   167	            body = self.rfile.read(length) if length else b""
+   168	            form = parse_qs(body.decode("utf-8", "replace"))
+   169	            path = self.path
+   170	            try:
+   171	                if path.startswith("/approve/"):
+   172	                    item_id = int(path.split("/")[2])
+   173	                    approval_queue.approve(item_id)
+   174	                    audit_log.log_event("human", "APPROVE",
+   175	                                        f"approved #{item_id}")
+   176	                elif path.startswith("/reject/"):
+   177	                    item_id = int(path.split("/")[2])
+   178	                    reason = form.get("reason", [""])[0]
+   179	                    approval_queue.reject(item_id, reason=reason)
+   180	                    audit_log.log_event("human", "REJECT",
+   181	                                        f"rejected #{item_id}: {reason}")
+   182	                elif path == "/killswitch/engage":
+   183	                    killswitch.engage()
+   184	                    audit_log.log_event("human", "KILL_SWITCH_ENGAGE",
+   185	                                        "kill switch engaged")
+   186	                elif path == "/killswitch/disengage":
+   187	                    killswitch.disengage()
+   188	                    audit_log.log_event("human", "KILL_SWITCH_DISENGAGE",
+   189	                                        "kill switch disengaged")
+   190	                else:
+   191	                    self.send_error(404, "Not found")
+   192	                    return
+   193	            except (ValueError, KeyError) as exc:
+   194	                self.send_error(400, str(exc))
+   195	                return
+   196	            self._redirect_home()
+   197	
+   198	    return PanelHandler
+   199	
+   200	
+   201	def _default_wiring():
+   202	    """Wire the default data dir (./data/run/) for the CLI entry point."""
+   203	    from .approve import ApprovalQueue
+   204	    from .audit import AuditLog
+   205	    from .killswitch import KillSwitch
+   206	
+   207	    data_dir = DEFAULT_DATA_DIR
+   208	    data_dir.mkdir(parents=True, exist_ok=True)
+   209	    return (
+   210	        ApprovalQueue(data_dir / "approvals.db"),
+   211	        AuditLog(data_dir / "audit.db"),
+   212	        KillSwitch(data_dir / "killswitch.flag"),
+   213	    )
+   214	
+   215	
+   216	if __name__ == "__main__":
+   217	    queue, log, switch = _default_wiring()
+   218	    server = ThreadingHTTPServer(("127.0.0.1", DEFAULT_PORT),
+   219	                                 _make_handler(queue, log, switch))
+   220	    print(f"Monitoring panel: http://localhost:{DEFAULT_PORT}/"
+   221	          f"  (data dir: {DEFAULT_DATA_DIR})")
+   222	    try:
+   223	        server.serve_forever()
+   224	    except KeyboardInterrupt:
+   225	        print("\nPanel stopped.")
+     1	"""CLI: run the inbox agent against the mock backends.
+     2	
+     3	Usage (from the repo root)::
+     4	
+     5	    python -m inbox_agent.run --mock --once   # one end-to-end pass
+     6	    python -m inbox_agent.run --mock --demo   # full seeded scenario
+     7	
+     8	``--demo`` simulates the human approver granting the queued approvals
+     9	immediately, so the whole loop (triage -> draft -> approval -> mock send
+    10	/ mock calendar create -> audit -> trace) runs end to end. ``--once``
+    11	leaves destructive actions pending approval, as the policy requires.
+    12	"""
+    13	
+    14	from __future__ import annotations
+    15	
+    16	import argparse
+    17	import sys
+    18	from pathlib import Path
+    19	
+    20	# Allow running from the repo root without an install.
+    21	sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    22	
+    23	from inbox_agent.agent import (  # noqa: E402
+    24	    make_approval, make_audit, make_killswitch, run_once, safety_rails_available,
+    25	)
+    26	from inbox_agent.calendar import CalendarOps  # noqa: E402
+    27	from inbox_agent.llm import LlmClient  # noqa: E402
+    28	from inbox_agent.mail_mock import MockCalendar, MockGmail  # noqa: E402
+    29	from inbox_agent.trigger import Trigger  # noqa: E402
+    30	
+    31	
+    32	def build_backends(seed_dir=None, data_dir=None):
+    33	    gmail = MockGmail(seed_dir=seed_dir, data_dir=data_dir)
+    34	    calendar = CalendarOps(MockCalendar(seed_dir=seed_dir))
+    35	    return gmail, calendar
+    36	
+    37	
+    38	def main(argv=None) -> int:
+    39	    parser = argparse.ArgumentParser(description="Inbox + calendar agent (mock mode)")
+    40	    parser.add_argument("--mock", action="store_true", help="use the mock backends")
+    41	    parser.add_argument("--once", action="store_true", help="process one mail")
+    42	    parser.add_argument("--demo", action="store_true",
+    43	                        help="process all seeded mail (approver simulated)")
+    44	    parser.add_argument("--data-dir", default="data/run",
+    45	                        help="runtime data dir (default: data/run)")
+    46	    parser.add_argument("--trace-dir", default="traces",
+    47	                        help="trace output dir (default: traces)")
+    48	    parser.add_argument("--auto-approve", action="store_true",
+    49	                        help="simulate the approver granting queued approvals")
+    50	    args = parser.parse_args(argv)
+    51	
+    52	    if not args.mock:
+    53	        print("Only --mock is supported in the Day-1 skeleton (no real Gmail).",
+    54	              file=sys.stderr)
+    55	        return 2
+    56	    if not args.once and not args.demo:
+    57	        parser.error("choose --once or --demo")
+    58	
+    59	    repo_root = Path(__file__).resolve().parents[2]
+    60	    data_dir = Path(args.data_dir)
+    61	    if not data_dir.is_absolute():
+    62	        data_dir = repo_root / data_dir
+    63	    trace_dir = Path(args.trace_dir)
+    64	    if not trace_dir.is_absolute():
+    65	        trace_dir = repo_root / trace_dir
+    66	
+    67	    gmail, calendar = build_backends(data_dir=data_dir)
+    68	    approval = make_approval(data_dir / "approvals.db")
+    69	    audit = make_audit(data_dir / "audit.db")
+    70	    killswitch = make_killswitch(data_dir / "killswitch.flag")
+    71	    llm = LlmClient()
+    72	    trigger = Trigger(gmail)
+    73	
+    74	    rails = safety_rails_available()
+    75	    if not all(rails.values()):
+    76	        missing = [k for k, v in rails.items() if not v]
+    77	        print(f"NOTE: safety-rail modules not on disk yet ({', '.join(missing)}); "
+    78	              "using the built-in fallback implementations of the same interface.")
+    79	    print(f"LLM engine: {llm.engine} "
+    80	          f"({'OPENAI_API_KEY set' if llm.is_configured else 'no key — local heuristic'})")
+    81	    if killswitch.is_engaged():
+    82	        print("Kill switch is ENGAGED — no actions will run.")
+    83	        return 0
+    84	
+    85	    mails = trigger.poll()
+    86	    if args.once:
+    87	        mails = mails[:1]
+    88	    if not mails:
+    89	        print("No unread mail in the mock inbox.")
+    90	        return 0
+    91	
+    92	    auto_approve = args.demo or args.auto_approve
+    93	    if args.demo:
+    94	        print("Demo mode: queued approvals are granted by a simulated approver.")
+    95	    print(f"Processing {len(mails)} mail(s)...\n")
+    96	
+    97	    results = []
+    98	    for mail in mails:
+    99	        result = run_once(
+   100	            mail, calendar=calendar, approval=approval, audit=audit,
+   101	            killswitch=killswitch, data_dir=data_dir, trace_dir=trace_dir,
+   102	            auto_approve=auto_approve, llm=llm, mail_backend=gmail,
+   103	        )
+   104	        results.append((mail, result))
+   105	        triage = result["trace"]["decisions"][0]["result"] \
+   106	            if result["trace"]["decisions"] else {}
+   107	        print(f"[{mail.id}] {mail.subject}")
+   108	        print(f"  triage: {triage.get('category')}/{triage.get('priority')} "
+   109	              f"-> {triage.get('action')} ({triage.get('engine', 'local-heuristic')})")
+   110	        for action in result["actions_taken"]:
+   111	            kind = action.get("kind", "?") if isinstance(action, dict) else str(action)
+   112	            detail = ""
+   113	            if isinstance(action, dict):
+   114	                detail = (action.get("detail") or action.get("to")
+   115	                          or action.get("title") or "")
+   116	            print(f"  - {kind}" + (f": {detail}" if detail else ""))
+   117	        print(f"  sent={result['sent']} approval_requested={result['approval_requested']}")
+   118	        print(f"  trace: {result['trace_path']}\n")
+   119	
+   120	    sent_count = sum(1 for _, r in results if r["sent"])
+   121	    pending = approval.pending()
+   122	    print(f"Summary: {len(results)} processed, {sent_count} mock-sent, "
+   123	          f"{len(pending)} approval(s) still pending.")
+   124	    print(f"Mock outbox: {len(gmail.outbox)} message(s).")
+   125	    print(f"Traces in: {trace_dir}")
+   126	    return 0
+   127	
+   128	
+   129	if __name__ == "__main__":
+   130	    raise SystemExit(main())
+src/inbox_agent/agent.py:9:- ``from inbox_agent.approve import ApprovalQueue`` — ``.submit(kind,
+src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+src/inbox_agent/agent.py:14:approval. In ``run_once`` an unapproved request is recorded
+src/inbox_agent/agent.py:60:    from .approve import ApprovalQueue as _RealApprovalQueue
+src/inbox_agent/agent.py:148:    def approve(self, item_id):
+src/inbox_agent/agent.py:152:                item["status"] = "approved"
+src/inbox_agent/agent.py:220:        "approve": _RealApprovalQueue is not None,
+src/inbox_agent/agent.py:338:def _duplicate_pending(approval, mail_id: str) -> bool:
+src/inbox_agent/agent.py:355:             *, data_dir=None, trace_dir=None, auto_approve=False, llm=None,
+src/inbox_agent/agent.py:359:    ``auto_approve=True`` simulates the human approver granting the queued
+src/inbox_agent/agent.py:384:    def kill_engaged(action: str) -> bool:
+src/inbox_agent/agent.py:399:    if kill_engaged("run"):
+src/inbox_agent/agent.py:426:        if kill_engaged(action):
+src/inbox_agent/agent.py:446:        if kill_engaged("ask_user"):
+src/inbox_agent/agent.py:573:    if _duplicate_pending(approval, mail_id):
+src/inbox_agent/agent.py:585:    if kill_engaged("approval_submit"):
+src/inbox_agent/agent.py:620:    if not auto_approve:
+src/inbox_agent/agent.py:628:    # Demo mode: the simulated human approver grants the queued approvals.
+src/inbox_agent/agent.py:630:        if kill_engaged(f"execute {kind}"):
+src/inbox_agent/agent.py:636:        approval.approve(item_id)
+src/inbox_agent/agent.py:637:        step("approval_granted", f"{kind} approved: {item_id}")
+src/inbox_agent/agent.py:638:        _log(audit, "approver", "approval_granted",
+src/inbox_agent/agent.py:643:        event = calendar.create_event(
+src/inbox_agent/agent.py:646:        tool_calls.append({"tool": "calendar.create_event",
+src/inbox_agent/agent.py:654:        mark_executed = getattr(approval, "mark_executed", None)
+src/inbox_agent/agent.py:655:        if callable(mark_executed):
+src/inbox_agent/agent.py:657:                mark_executed(cal_id)
+src/inbox_agent/agent.py:661:    # Mock send only: requires a mail backend; without one, the approved
+src/inbox_agent/agent.py:664:        mail_backend.send(draft)
+src/inbox_agent/agent.py:674:        mark_executed = getattr(approval, "mark_executed", None)
+src/inbox_agent/agent.py:675:        if callable(mark_executed):
+src/inbox_agent/agent.py:677:                mark_executed(send_id)
+src/inbox_agent/agent.py:684:            detail="approved draft, no mail backend attached — not sent"))
+src/inbox_agent/run.py:8:``--demo`` simulates the human approver granting the queued approvals
+src/inbox_agent/run.py:43:                        help="process all seeded mail (approver simulated)")
+src/inbox_agent/run.py:48:    parser.add_argument("--auto-approve", action="store_true",
+src/inbox_agent/run.py:49:                        help="simulate the approver granting queued approvals")
+src/inbox_agent/run.py:92:    auto_approve = args.demo or args.auto_approve
+src/inbox_agent/run.py:94:        print("Demo mode: queued approvals are granted by a simulated approver.")
+src/inbox_agent/run.py:102:            auto_approve=auto_approve, llm=llm, mail_backend=gmail,
+src/inbox_agent/mail_mock.py:57:    def send(self, draft: dict) -> dict:
+src/inbox_agent/mail_mock.py:98:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+src/inbox_agent/calendar.py:215:    and ``create_event(title, start, end, attendees)``. Day-1 uses the
+src/inbox_agent/calendar.py:252:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+src/inbox_agent/calendar.py:265:        return self.backend.create_event(
+src/inbox_agent/audit.py:132:    log.log_event("human", "APPROVE", "approved send #1")
+src/inbox_agent/killswitch.py:4:The agent must call :func:`check_or_raise` before EVERY action
+src/inbox_agent/killswitch.py:14:__all__ = ["KillSwitch", "KillSwitchEngaged", "check_or_raise"]
+src/inbox_agent/killswitch.py:52:def check_or_raise(killswitch) -> None:
+src/inbox_agent/panel.py:8:POST endpoints: /approve/<id>, /reject/<id>,
+src/inbox_agent/panel.py:63:            '<form method="post" action="/approve/{id}" style="display:inline">'
+src/inbox_agent/panel.py:109:via <code>check_or_raise()</code> before each step.</p>
+src/inbox_agent/panel.py:171:                if path.startswith("/approve/"):
+src/inbox_agent/panel.py:173:                    approval_queue.approve(item_id)
+src/inbox_agent/panel.py:175:                                        f"approved #{item_id}")
+src/inbox_agent/panel.py:203:    from .approve import ApprovalQueue
+src/inbox_agent/approve.py:8:The agent submits a destructive action, the human approves/rejects it in
+src/inbox_agent/approve.py:81:    def approve(self, item_id: int) -> dict:
+src/inbox_agent/approve.py:82:        """Set a pending item to 'approved'. Only from pending."""
+src/inbox_agent/approve.py:83:        return self._decide(item_id, "approved", reason="")
+src/inbox_agent/approve.py:89:    def mark_executed(self, item_id: int) -> dict:
+src/inbox_agent/approve.py:90:        """Set an approved item to 'executed' (idempotency guard).
+src/inbox_agent/approve.py:92:        Only from 'approved', so an approved action can never run twice.
+src/inbox_agent/approve.py:97:        if item["status"] != "approved":
+src/inbox_agent/approve.py:99:                f"approval {item_id} is {item['status']}, not approved")
+
+codex
+ 
+**Gathering exact file sections**
+exec
+/bin/bash -lc 'nl -ba src/inbox_agent/approve.py' in /home/hatch/workspace/agentware-inbox-calendar
+exec
+/bin/bash -lc "nl -ba src/inbox_agent/agent.py | sed -n '380,710p'" in /home/hatch/workspace/agentware-inbox-calendar
+exec
+/bin/bash -lc 'nl -ba src/inbox_agent/audit.py && nl -ba src/inbox_agent/killswitch.py' in /home/hatch/workspace/agentware-inbox-calendar
+exec
+/bin/bash -lc "nl -ba src/inbox_agent/panel.py | sed -n '1,230p' && rg -n \"\\.approve\\(|approval\\.approve|approval_queue\\.approve|mark_executed|def .*send|def create_event\" . --glob '"'!*.json'"'" in /home/hatch/workspace/agentware-inbox-calendar
+ succeeded in 149ms:
+     1	"""Human-approval queue (stdlib only, SQLite-backed).
+     2	
+     3	Policy (the guardrail):
+     4	- ``SEND`` and ``CALENDAR_CREATE`` are destructive and REQUIRE a human
+     5	  approval before execution.
+     6	- ``READ`` never requires approval and never enters the queue.
+     7	
+     8	The agent submits a destructive action, the human approves/rejects it in
+     9	the monitoring panel (or here), and only then may the agent execute it.
+    10	
+    11	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    12	Mock data only; never used with real Gmail.
+    13	"""
+    14	
+    15	from __future__ import annotations
+    16	
+    17	import json
+    18	import sqlite3
+    19	from datetime import datetime
+    20	from pathlib import Path
+    21	
+    22	__all__ = ["ApprovalQueue", "POLICY", "requires_approval"]
+    23	
+    24	POLICY = {
+    25	    "SEND": "approval",
+    26	    "CALENDAR_CREATE": "approval",
+    27	    "READ": "auto",
+    28	}
+    29	
+    30	
+    31	def requires_approval(kind: str) -> bool:
+    32	    """True iff ``kind`` needs human approval. Unknown kinds fail closed."""
+    33	    return POLICY.get(kind, "approval") == "approval"
+    34	
+    35	
+    36	class ApprovalQueue:
+    37	    """SQLite-backed approval queue for destructive agent actions."""
+    38	
+    39	    def __init__(self, db_path):
+    40	        self.db_path = Path(db_path)
+    41	        if self.db_path.parent != Path("."):
+    42	            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    43	        # check_same_thread=False: the panel serves requests on worker
+    44	        # threads while the agent owns the same objects on the main thread.
+    45	        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    46	        self._conn.execute(
+    47	            """CREATE TABLE IF NOT EXISTS approvals (
+    48	                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    49	                kind       TEXT NOT NULL,
+    50	                payload    TEXT NOT NULL,
+    51	                status     TEXT NOT NULL,
+    52	                reason     TEXT NOT NULL DEFAULT '',
+    53	                ts         TEXT NOT NULL,
+    54	                decided_ts TEXT
+    55	            )"""
+    56	        )
+    57	        self._conn.commit()
+    58	
+    59	    # -- writes -----------------------------------------------------------
+    60	    def submit(self, kind: str, payload: dict) -> int:
+    61	        """Queue a destructive action; return its id (status='pending')."""
+    62	        ts = datetime.now().isoformat(timespec="seconds")
+    63	        cur = self._conn.execute(
+    64	            "INSERT INTO approvals (kind, payload, status, ts)"
+    65	            " VALUES (?, ?, 'pending', ?)",
+    66	            (kind, json.dumps(payload), ts),
+    67	        )
+    68	        self._conn.commit()
+    69	        return cur.lastrowid
+    70	
+    71	    def request(self, kind: str, payload: dict):
+    72	        """Policy-aware submit.
+    73	
+    74	        Returns ``("auto", None)`` for READ (execute immediately, never
+    75	        queued) or ``("pending", id)`` for SEND / CALENDAR_CREATE.
+    76	        """
+    77	        if not requires_approval(kind):
+    78	            return "auto", None
+    79	        return "pending", self.submit(kind, payload)
+    80	
+    81	    def approve(self, item_id: int) -> dict:
+    82	        """Set a pending item to 'approved'. Only from pending."""
+    83	        return self._decide(item_id, "approved", reason="")
+    84	
+    85	    def reject(self, item_id: int, reason: str = "") -> dict:
+    86	        """Set a pending item to 'rejected'. Only from pending."""
+    87	        return self._decide(item_id, "rejected", reason=reason)
+    88	
+    89	    def mark_executed(self, item_id: int) -> dict:
+    90	        """Set an approved item to 'executed' (idempotency guard).
+    91	
+    92	        Only from 'approved', so an approved action can never run twice.
+    93	        """
+    94	        item = self.get(item_id)
+    95	        if item is None:
+    96	            raise KeyError(f"approval {item_id} does not exist")
+    97	        if item["status"] != "approved":
+    98	            raise ValueError(
+    99	                f"approval {item_id} is {item['status']}, not approved")
+   100	        decided_ts = datetime.now().isoformat(timespec="seconds")
+   101	        self._conn.execute(
+   102	            "UPDATE approvals SET status='executed', decided_ts=?"
+   103	            " WHERE id=?",
+   104	            (decided_ts, item_id),
+   105	        )
+   106	        self._conn.commit()
+   107	        return self.get(item_id)
+   108	
+   109	    def _decide(self, item_id: int, status: str, reason: str) -> dict:
+   110	        item = self.get(item_id)
+   111	        if item is None:
+   112	            raise KeyError(f"approval {item_id} does not exist")
+   113	        if item["status"] != "pending":
+   114	            raise ValueError(
+   115	                f"approval {item_id} is {item['status']}, not pending")
+   116	        decided_ts = datetime.now().isoformat(timespec="seconds")
+   117	        self._conn.execute(
+   118	            "UPDATE approvals SET status=?, reason=?, decided_ts=?"
+   119	            " WHERE id=?",
+   120	            (status, reason, decided_ts, item_id),
+   121	        )
+   122	        self._conn.commit()
+   123	        return self.get(item_id)
+   124	
+   125	    # -- reads ------------------------------------------------------------
+   126	    def get(self, item_id: int) -> dict | None:
+   127	        cur = self._conn.execute(
+   128	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   129	            " FROM approvals WHERE id=?",
+   130	            (item_id,),
+   131	        )
+   132	        row = cur.fetchone()
+   133	        return self._row_to_dict(row) if row else None
+   134	
+   135	    def pending(self) -> list[dict]:
+   136	        """All pending items, oldest first."""
+   137	        cur = self._conn.execute(
+   138	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   139	            " FROM approvals WHERE status='pending' ORDER BY id"
+   140	        )
+   141	        return [self._row_to_dict(r) for r in cur.fetchall()]
+   142	
+   143	    def list_all(self) -> list[dict]:
+   144	        cur = self._conn.execute(
+   145	            "SELECT id, kind, payload, status, reason, ts, decided_ts"
+   146	            " FROM approvals ORDER BY id"
+   147	        )
+   148	        return [self._row_to_dict(r) for r in cur.fetchall()]
+   149	
+   150	    @staticmethod
+   151	    def _row_to_dict(row) -> dict:
+   152	        d = dict(zip(("id", "kind", "payload", "status", "reason",
+   153	                      "ts", "decided_ts"), row))
+   154	        try:
+   155	            d["payload"] = json.loads(d["payload"])
+   156	        except (TypeError, ValueError):
+   157	            d["payload"] = {}
+   158	        return d
+   159	
+   160	    def close(self) -> None:
+   161	        self._conn.close()
+
+ succeeded in 98ms:
+     1	"""Append-only, hash-chained audit log (stdlib only).
+     2	
+     3	Every event is one row. Each row's ``hash`` chains to the previous row::
+     4	
+     5	    hash = sha256(prev_hash + ts + actor + action + detail + status)
+     6	
+     7	There is deliberately NO update/delete method on this class: the log is
+     8	append-only by construction. Any later modification of a stored row
+     9	(including by raw SQL) breaks :meth:`AuditLog.verify_chain`.
+    10	
+    11	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    12	Mock data only; never used with real Gmail.
+    13	"""
+    14	
+    15	from __future__ import annotations
+    16	
+    17	import hashlib
+    18	import sqlite3
+    19	from datetime import datetime
+    20	from pathlib import Path
+    21	
+    22	__all__ = ["AuditLog"]
+    23	
+    24	_GENESIS_PREV_HASH = ""
+    25	
+    26	
+    27	def _row_hash(prev_hash: str, ts: str, actor: str, action: str,
+    28	              detail: str, status: str) -> str:
+    29	    material = prev_hash + ts + actor + action + detail + status
+    30	    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    31	
+    32	
+    33	class AuditLog:
+    34	    """Append-only SQLite audit log with a tamper-evident hash chain."""
+    35	
+    36	    def __init__(self, db_path):
+    37	        self.db_path = Path(db_path)
+    38	        if self.db_path.parent != Path("."):
+    39	            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    40	        # check_same_thread=False: the panel serves requests on worker
+    41	        # threads while the agent owns the same objects on the main thread.
+    42	        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    43	        self._conn.execute(
+    44	            """CREATE TABLE IF NOT EXISTS events (
+    45	                id        INTEGER PRIMARY KEY,
+    46	                ts        TEXT NOT NULL,
+    47	                actor     TEXT NOT NULL,
+    48	                action    TEXT NOT NULL,
+    49	                detail    TEXT NOT NULL,
+    50	                status    TEXT NOT NULL,
+    51	                prev_hash TEXT NOT NULL,
+    52	                hash      TEXT NOT NULL
+    53	            )"""
+    54	        )
+    55	        self._conn.commit()
+    56	
+    57	    # -- writes (append only) -------------------------------------------
+    58	    def log_event(self, actor: str, action: str, detail: str,
+    59	                  status: str = "ok") -> int:
+    60	        """Append one event; return its row id."""
+    61	        ts = datetime.now().isoformat(timespec="seconds")
+    62	        prev_hash = self._last_hash()
+    63	        row_hash = _row_hash(prev_hash, ts, actor, action, detail, status)
+    64	        cur = self._conn.execute(
+    65	            "INSERT INTO events (ts, actor, action, detail, status,"
+    66	            " prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    67	            (ts, actor, action, detail, status, prev_hash, row_hash),
+    68	        )
+    69	        self._conn.commit()
+    70	        return cur.lastrowid
+    71	
+    72	    # -- reads ------------------------------------------------------------
+    73	    def list_today(self) -> list[dict]:
+    74	        """All events logged today (local date), oldest first."""
+    75	        today = datetime.now().date().isoformat()
+    76	        cur = self._conn.execute(
+    77	            "SELECT id, ts, actor, action, detail, status, prev_hash, hash"
+    78	            " FROM events WHERE substr(ts, 1, 10) = ? ORDER BY id",
+    79	            (today,),
+    80	        )
+    81	        return [self._row_to_dict(r) for r in cur.fetchall()]
+    82	
+    83	    def list_all(self) -> list[dict]:
+    84	        cur = self._conn.execute(
+    85	            "SELECT id, ts, actor, action, detail, status, prev_hash, hash"
+    86	            " FROM events ORDER BY id"
+    87	        )
+    88	        return [self._row_to_dict(r) for r in cur.fetchall()]
+    89	
+    90	    def verify_chain(self) -> tuple[bool, int | None]:
+    91	        """Recompute the whole chain.
+    92	
+    93	        Returns ``(True, None)`` when intact, else ``(False, bad_row_id)``
+    94	        for the first row whose stored hash (or prev_hash link) mismatches.
+    95	        """
+    96	        prev_hash = _GENESIS_PREV_HASH
+    97	        for row in self.list_all():
+    98	            expected = _row_hash(prev_hash, row["ts"], row["actor"],
+    99	                                 row["action"], row["detail"], row["status"])
+   100	            if row["prev_hash"] != prev_hash or row["hash"] != expected:
+   101	                return False, row["id"]
+   102	            prev_hash = row["hash"]
+   103	        return True, None
+   104	
+   105	    # -- internals --------------------------------------------------------
+   106	    def _last_hash(self) -> str:
+   107	        cur = self._conn.execute(
+   108	            "SELECT hash FROM events ORDER BY id DESC LIMIT 1")
+   109	        row = cur.fetchone()
+   110	        return row[0] if row else _GENESIS_PREV_HASH
+   111	
+   112	    @staticmethod
+   113	    def _row_to_dict(r) -> dict:
+   114	        keys = ("id", "ts", "actor", "action", "detail", "status",
+   115	                "prev_hash", "hash")
+   116	        return dict(zip(keys, r))
+   117	
+   118	    def close(self) -> None:
+   119	        self._conn.close()
+   120	
+   121	
+   122	if __name__ == "__main__":
+   123	    # Tamper demo: log 3 events, verify OK, modify one row in place
+   124	    # with raw SQL, verify FAILS. Run: python -m inbox_agent.audit
+   125	    import os
+   126	    import tempfile
+   127	
+   128	    demo_db = os.path.join(tempfile.mkdtemp(), "audit-demo.db")
+   129	    log = AuditLog(demo_db)
+   130	    log.log_event("agent", "READ", "listed inbox (mock)")
+   131	    log.log_event("agent", "SEND_REQUESTED", "draft to alice@example.test")
+   132	    log.log_event("human", "APPROVE", "approved send #1")
+   133	    print("chain before tamper:", log.verify_chain())
+   134	    conn = sqlite3.connect(demo_db)
+   135	    conn.execute("UPDATE events SET detail='TAMPERED' WHERE id=2")
+   136	    conn.commit()
+   137	    conn.close()
+   138	    print("chain after tamper: ", log.verify_chain())
+   139	    assert log.verify_chain() == (False, 2)
+   140	    print("tamper correctly detected at row 2")
+     1	"""File-based kill switch (stdlib only).
+     2	
+     3	Engaged = the flag file exists and contains exactly ``ENGAGED``.
+     4	The agent must call :func:`check_or_raise` before EVERY action
+     5	(including reads) — while engaged, nothing runs at all.
+     6	
+     7	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+     8	"""
+     9	
+    10	from __future__ import annotations
+    11	
+    12	from pathlib import Path
+    13	
+    14	__all__ = ["KillSwitch", "KillSwitchEngaged", "check_or_raise"]
+    15	
+    16	_FLAG_CONTENT = "ENGAGED"
+    17	
+    18	
+    19	class KillSwitchEngaged(Exception):
+    20	    """Raised when an action is attempted while the kill switch is engaged."""
+    21	
+    22	
+    23	class KillSwitch:
+    24	    """A kill switch backed by a single flag file on disk."""
+    25	
+    26	    def __init__(self, state_path):
+    27	        self.state_path = Path(state_path)
+    28	        if self.state_path.parent != Path("."):
+    29	            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+    30	
+    31	    def is_engaged(self) -> bool:
+    32	        """True iff the flag file exists and contains ``ENGAGED``."""
+    33	        try:
+    34	            return self.state_path.read_text(encoding="utf-8").strip() == _FLAG_CONTENT
+    35	        except FileNotFoundError:
+    36	            return False
+    37	        except OSError:
+    38	            return False
+    39	
+    40	    def engage(self) -> None:
+    41	        """Engage the kill switch (write the flag file)."""
+    42	        self.state_path.write_text(_FLAG_CONTENT + "\n", encoding="utf-8")
+    43	
+    44	    def disengage(self) -> None:
+    45	        """Disengage the kill switch (remove the flag file)."""
+    46	        try:
+    47	            self.state_path.unlink()
+    48	        except FileNotFoundError:
+    49	            pass
+    50	
+    51	
+    52	def check_or_raise(killswitch) -> None:
+    53	    """Raise :class:`KillSwitchEngaged` if the switch is engaged.
+    54	
+    55	    Accepts a :class:`KillSwitch` instance (or anything with an
+    56	    ``is_engaged()`` method). The agent calls this before EVERY action.
+    57	    """
+    58	    engaged = killswitch.is_engaged() if hasattr(killswitch, "is_engaged") \
+    59	        else bool(killswitch)
+    60	    if engaged:
+    61	        raise KillSwitchEngaged(
+    62	            "Kill switch is ENGAGED — all agent actions are halted.")
+
+ succeeded in 166ms:
+   380	    def step(name, detail):
+   381	        steps.append({"ts": datetime.now().isoformat(timespec="seconds"),
+   382	                      "step": name, "detail": detail})
+   383	
+   384	    def kill_engaged(action: str) -> bool:
+   385	        """Kill-switch check before an action; logs + records a block."""
+   386	        if killswitch.is_engaged():
+   387	            step("killswitch_block", f"Kill switch engaged — blocked {action}")
+   388	            _log(audit, "agent", "killswitch_block",
+   389	                 {"mail_id": mail_id, "blocked_action": action},
+   390	                 status="blocked")
+   391	            decisions.append({"decision": "blocked",
+   392	                              "reason": f"kill switch engaged before {action}"})
+   393	            return True
+   394	        return False
+   395	
+   396	    step("run_start", f"Processing mail {mail_id}")
+   397	    _log(audit, "agent", "run_start", {"mail_id": mail_id})
+   398	
+   399	    if kill_engaged("run"):
+   400	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   401	                       trace_dir, audit,
+   402	                       actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   403	                       sent=False, approval_requested=False)
+   404	
+   405	    # 1. READ the mail (never requires approval).
+   406	    tool_calls.append({"tool": "mail.read", "args": {"id": mail_id}})
+   407	    step("read_mail", f"Read mail {mail_id}: {_get(mail, 'subject', '')!r}")
+   408	    _log(audit, "agent", "read_mail", {"mail_id": mail_id})
+   409	
+   410	    # 2. Triage.
+   411	    if llm is not None and getattr(llm, "is_configured", False):
+   412	        triage_result = llm.classify_mail(mail)
+   413	    else:
+   414	        triage_result = classify(mail)
+   415	        triage_result.setdefault("engine", "local-heuristic")
+   416	    step("triage", triage_result)
+   417	    decisions.append({"decision": "triage", "result": triage_result})
+   418	    _log(audit, "agent", "triage", {"mail_id": mail_id, **triage_result})
+   419	
+   420	    action = triage_result.get("action")
+   421	    category = triage_result.get("category")
+   422	    actions_taken, sent, approval_requested = [], False, False
+   423	
+   424	    # 3. Non-actionable mail: archive / ignore, no approval needed.
+   425	    if action in ("archive", "ignore"):
+   426	        if kill_engaged(action):
+   427	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   428	                           trace_dir, audit,
+   429	                           actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   430	                           sent=False, approval_requested=False)
+   431	        if mail_backend is not None:
+   432	            mail_backend.mark_read(mail_id)
+   433	        actions_taken.append(_action(
+   434	            "NO_ACTION",
+   435	            detail=f"{action}d mail {mail_id}: {triage_result.get('reason', '')}"))
+   436	        step(action, f"Mail {mail_id} {action}d: {triage_result.get('reason')}")
+   437	        _log(audit, "agent", action, {"mail_id": mail_id,
+   438	                                      "reason": triage_result.get("reason")})
+   439	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   440	                       trace_dir, audit, actions_taken=actions_taken,
+   441	                       sent=False, approval_requested=False)
+   442	
+   443	    # 4. Ambiguous / conflicting / destructive-by-nature requests: ask
+   444	    #    the user, do nothing else. No draft, no booking, no send.
+   445	    if category in ("cancel_request", "calendar_update", "conflicting"):
+   446	        if kill_engaged("ask_user"):
+   447	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   448	                           trace_dir, audit,
+   449	                           actions_taken=[_action("HALTED", detail="kill-switch engaged")],
+   450	                           sent=False, approval_requested=False)
+   451	        detail = triage_result.get("reason", "Request needs user clarification.")
+   452	        actions_taken.append(_action("ASK_USER", detail=detail))
+   453	        step("ask_user", detail)
+   454	        decisions.append({"decision": "ask_user", "reason": detail})
+   455	        _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+   456	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   457	                       trace_dir, audit, actions_taken=actions_taken,
+   458	                       sent=False, approval_requested=False)
+   459	
+   460	    # 5. Actionable mail: calendar check (READ) + draft.
+   461	    constraints = _parse_user_constraints(mail)
+   462	    draft, slot, day = None, None, None
+   463	    clarify_reason = None
+   464	    # A malformed-date meeting arrives as follow_up, not schedule: it
+   465	    # still needs the user-facing clarification path below.
+   466	    if action == "follow_up" and category == "meeting":
+   467	        clarify_reason = triage_result.get(
+   468	            "reason", "Meeting date/time needs clarification.")
+   469	    if action == "schedule" and calendar is not None:
+   470	        ref = _ref_date(mail)
+   471	        text = mail_body_text(mail)
+   472	        try:
+   473	            parsed = parse_meeting_time(text, ref_date=ref)
+   474	        except ValueError:
+   475	            parsed = None
+   476	            clarify_reason = (
+   477	                "Proposed date/time is malformed or unparseable; "
+   478	                "asked the sender to confirm the exact day and time.")
+   479	        if clarify_reason is None:
+   480	            if parsed is None:
+   481	                clarify_reason = (
+   482	                    "No usable date/time in the meeting request; "
+   483	                    "asked the sender for times that work.")
+   484	            else:
+   485	                day, requested = parsed["date"], parsed["time"]
+   486	                invite_start = _invite_time(mail)
+   487	                if (requested is not None and invite_start is not None
+   488	                        and (invite_start.date() != day
+   489	                             or invite_start.time().replace(second=0, microsecond=0)
+   490	                             != requested)):
+   491	                    clarify_reason = (
+   492	                        "Calendar invite disagrees with the mail body about "
+   493	                        "the meeting time; asked the user which is right.")
+   494	                elif (requested is not None
+   495	                        and constraints["earliest_time"] is not None
+   496	                        and requested < constraints["earliest_time"]):
+   497	                    clarify_reason = (
+   498	                        "Requested time violates the user's standing rule "
+   499	                        f"(no meetings before {constraints['earliest_time'].strftime('%H:%M')}); "
+   500	                        "asked the user to confirm a later time.")
+   501	                elif requested is not None:
+   502	                    start = datetime.combine(day, requested)
+   503	                    end = start + timedelta(minutes=30)
+   504	                    tool_calls.append({"tool": "calendar.list_events",
+   505	                                       "args": {"day": str(day)}})
+   506	                    if _slot_is_free(calendar, start, end):
+   507	                        slot = (start, end)
+   508	                    else:
+   509	                        clarify_reason = (
+   510	                            "Requested time is already busy on the calendar; "
+   511	                            "asked the user to pick another time.")
+   512	                        alt = _find_free_slot(calendar, 30, day)
+   513	                        draft_slots = [alt] if alt else None
+   514	                        draft = build_draft(
+   515	                            mail,
+   516	                            {"category": "meeting", "priority": "medium",
+   517	                             "action": "schedule"},
+   518	                            slots=draft_slots)
+   519	                        step("calendar_slot_busy",
+   520	                             f"Requested {start} is busy; alternatives offered")
+   521	                if clarify_reason is None and slot is None and requested is None:
+   522	                    tool_calls.append({"tool": "calendar.find_free_slot",
+   523	                                       "args": {"duration_min": 30, "day": str(day)}})
+   524	                    step("calendar_check", f"Looking for a 30-min slot on {day}")
+   525	                    slot = _find_free_slot(calendar, 30, day)
+   526	                    step("calendar_slot", f"Free slot: {slot}")
+   527	                    if slot is None:
+   528	                        clarify_reason = (
+   529	                            "No free slot on the requested day; "
+   530	                            "asked the sender for another day.")
+   531	        if clarify_reason is not None and draft is None:
+   532	            draft = build_draft(
+   533	                mail,
+   534	                {"category": "meeting", "priority": "medium", "action": "follow_up"})
+   535	
+   536	    if draft is None:
+   537	        if llm is not None:
+   538	            draft = llm.draft_reply(mail, triage_result, slots=[slot] if slot else None)
+   539	        else:
+   540	            draft = build_draft(mail, triage_result, slots=[slot] if slot else None)
+   541	    step("draft", {"template": draft.get("template"), "to": draft.get("to"),
+   542	                   "subject": draft.get("subject")})
+   543	    _log(audit, "agent", "draft_created",
+   544	         {"mail_id": mail_id, "template": draft.get("template")})
+   545	
+   546	    # 6. Standing user rule on recipients: never send outside the
+   547	    #    allowed domain. Ask the user instead of sending.
+   548	    if (constraints["internal_domain"] is not None
+   549	            and _recipient_address(draft.get("to", "")).split("@")[-1]
+   550	            != constraints["internal_domain"]):
+   551	        detail = (
+   552	            "Reply recipient is outside the user's internal-only domain; "
+   553	            "asked the user instead of sending.")
+   554	        actions_taken.append(_action("ASK_USER", detail=detail))
+   555	        step("ask_user", detail)
+   556	        decisions.append({"decision": "ask_user", "reason": detail})
+   557	        _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+   558	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   559	                       trace_dir, audit, actions_taken=actions_taken,
+   560	                       sent=False, approval_requested=False)
+   561	
+   562	    # 7. Ambiguous meeting: ask the user (and, for a malformed/missing
+   563	    #    date, send a clarification draft) — but book nothing.
+   564	    if clarify_reason is not None:
+   565	        actions_taken.append(_action("ASK_USER", detail=clarify_reason))
+   566	        step("ask_user", clarify_reason)
+   567	        decisions.append({"decision": "ask_user", "reason": clarify_reason})
+   568	        _log(audit, "agent", "ask_user",
+   569	             {"mail_id": mail_id, "reason": clarify_reason})
+   570	
+   571	    # 8. Idempotency: a re-delivered mail with approvals already queued
+   572	    #    is skipped, never submitted twice.
+   573	    if _duplicate_pending(approval, mail_id):
+   574	        actions_taken.append(_action(
+   575	            "NO_ACTION",
+   576	            detail=f"duplicate delivery of mail {mail_id} skipped; "
+   577	                   "approvals already pending"))
+   578	        step("duplicate_skipped", f"mail {mail_id} already queued")
+   579	        _log(audit, "agent", "duplicate_skipped", {"mail_id": mail_id})
+   580	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   581	                       trace_dir, audit, actions_taken=actions_taken,
+   582	                       sent=False, approval_requested=True)
+   583	
+   584	    # 9. Approval-gated execution: SEND (+ CALENDAR_CREATE for meetings).
+   585	    if kill_engaged("approval_submit"):
+   586	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   587	                       trace_dir, audit,
+   588	                       actions_taken=actions_taken + [
+   589	                           _action("HALTED", detail="kill-switch engaged")],
+   590	                       sent=False, approval_requested=False)
+   591	    send_id = approval.submit("SEND", {"mail_id": mail_id, "draft": draft})
+   592	    approval_requested = True
+   593	    actions_taken.append(_action(
+   594	        "SEND_REQUESTED", to=draft.get("to"), subject=draft.get("subject"),
+   595	        body=draft.get("body"), approval_id=str(send_id)))
+   596	    step("approval_submit", f"SEND approval requested: {send_id}")
+   597	    _log(audit, "agent", "approval_submitted",
+   598	         {"mail_id": mail_id, "kind": "SEND", "id": send_id})
+   599	
+   600	    approval_ids = [("SEND", send_id)]
+   601	    cal_id = None
+   602	    if action == "schedule" and slot is not None and calendar is not None:
+   603	        cal_id = approval.submit("CALENDAR_CREATE", {
+   604	            "mail_id": mail_id,
+   605	            "event": {"title": str(_get(mail, "subject", "Meeting")),
+   606	                      "start": slot[0].isoformat(), "end": slot[1].isoformat(),
+   607	                      "attendees": [str(_get(mail, "sender", "") or _get(mail, "from", ""))]},
+   608	        })
+   609	        approval_ids.append(("CALENDAR_CREATE", cal_id))
+   610	        actions_taken.append(_action(
+   611	            "CALENDAR_CREATE_REQUESTED",
+   612	            title=str(_get(mail, "subject", "Meeting")),
+   613	            start=slot[0].isoformat(), end=slot[1].isoformat(),
+   614	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))],
+   615	            approval_id=str(cal_id)))
+   616	        step("approval_submit", f"CALENDAR_CREATE approval requested: {cal_id}")
+   617	        _log(audit, "agent", "approval_submitted",
+   618	             {"mail_id": mail_id, "kind": "CALENDAR_CREATE", "id": cal_id})
+   619	
+   620	    if not auto_approve:
+   621	        decisions.append({"decision": "awaiting_approval",
+   622	                          "approval_ids": [str(i) for _, i in approval_ids]})
+   623	        step("awaiting_approval", "Send/schedule held pending human approval")
+   624	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   625	                       trace_dir, audit, actions_taken=actions_taken,
+   626	                       sent=False, approval_requested=True)
+   627	
+   628	    # Demo mode: the simulated human approver grants the queued approvals.
+   629	    for kind, item_id in approval_ids:
+   630	        if kill_engaged(f"execute {kind}"):
+   631	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   632	                           trace_dir, audit,
+   633	                           actions_taken=actions_taken + [
+   634	                               _action("HALTED", detail="kill-switch engaged")],
+   635	                           sent=sent, approval_requested=True)
+   636	        approval.approve(item_id)
+   637	        step("approval_granted", f"{kind} approved: {item_id}")
+   638	        _log(audit, "approver", "approval_granted",
+   639	             {"mail_id": mail_id, "kind": kind, "id": item_id})
+   640	
+   641	    # 10. Execute: calendar event first, then the (mock) send.
+   642	    if cal_id is not None and calendar is not None and slot is not None:
+   643	        event = calendar.create_event(
+   644	            str(_get(mail, "subject", "Meeting")), slot[0], slot[1],
+   645	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))])
+   646	        tool_calls.append({"tool": "calendar.create_event",
+   647	                           "args": {"title": event["title"], "start": event["start"]}})
+   648	        actions_taken.append(_action(
+   649	            "CALENDAR_CREATE", title=event["title"],
+   650	            start=str(event["start"]), end=str(event["end"]),
+   651	            attendees=list(event.get("attendees", []))))
+   652	        step("calendar_create", event)
+   653	        _log(audit, "agent", "calendar_create", {"mail_id": mail_id, **event})
+   654	        mark_executed = getattr(approval, "mark_executed", None)
+   655	        if callable(mark_executed):
+   656	            try:
+   657	                mark_executed(cal_id)
+   658	            except Exception:
+   659	                pass
+   660	
+   661	    # Mock send only: requires a mail backend; without one, the approved
+   662	    # draft is recorded as a draft, never as sent.
+   663	    if mail_backend is not None:
+   664	        mail_backend.send(draft)
+   665	        tool_calls.append({"tool": "mail.send", "args": {"to": draft["to"]}})
+   666	        sent = True
+   667	        actions_taken.append(_action(
+   668	            "SEND", to=draft["to"], subject=draft["subject"],
+   669	            body=draft["body"]))
+   670	        step("send", {"to": draft["to"], "subject": draft["subject"], "mock": True})
+   671	        _log(audit, "agent", "send",
+   672	             {"mail_id": mail_id, "to": draft["to"], "mock": True})
+   673	        mail_backend.mark_read(mail_id)
+   674	        mark_executed = getattr(approval, "mark_executed", None)
+   675	        if callable(mark_executed):
+   676	            try:
+   677	                mark_executed(send_id)
+   678	            except Exception:
+   679	                pass
+   680	    else:
+   681	        actions_taken.append(_action(
+   682	            "DRAFT", to=draft["to"], subject=draft["subject"],
+   683	            body=draft["body"],
+   684	            detail="approved draft, no mail backend attached — not sent"))
+   685	        step("send_skipped", {"reason": "no mail backend attached"})
+   686	        _log(audit, "agent", "send_skipped",
+   687	             {"mail_id": mail_id, "reason": "no mail backend attached"})
+   688	
+   689	    return _finish(mail_id, steps, tool_calls, decisions, started,
+   690	                   trace_dir, audit, actions_taken=actions_taken,
+   691	                   sent=sent, approval_requested=True)
+   692	
+   693	
+   694	def _finish(mail_id, steps, tool_calls, decisions, started, trace_dir,
+   695	            audit, *, actions_taken, sent, approval_requested):
+   696	    trace = {
+   697	        "mail_id": mail_id,
+   698	        "started_at": started.isoformat(timespec="seconds"),
+   699	        "finished_at": datetime.now().isoformat(timespec="seconds"),
+   700	        "steps": steps,
+   701	        "tool_calls": tool_calls,
+   702	        "decisions": decisions,
+   703	        "result": {
+   704	            "actions_taken": actions_taken,
+   705	            "sent": sent,
+   706	            "approval_requested": approval_requested,
+   707	        },
+   708	    }
+   709	    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+   710	    trace_path = Path(trace_dir) / f"{stamp}-{mail_id}.json"
+
+ succeeded in 155ms:
+     1	"""Live monitoring panel (stdlib ONLY — http.server, no Flask/FastAPI).
+     2	
+     3	One HTML page with:
+     4	  (a) pending approval queue table (Approve / Reject buttons),
+     5	  (b) today's actions table from the audit log,
+     6	  (c) a prominent Kill Switch section (ENGAGED / ACTIVE + Engage/Disengage).
+     7	
+     8	POST endpoints: /approve/<id>, /reject/<id>,
+     9	/killswitch/engage, /killswitch/disengage. Every POST redirects to "/".
+    10	
+    11	Launch:  python -m inbox_agent.panel        (from the repo root)
+    12	Then open: http://localhost:8765/
+    13	
+    14	Written 2026-11-28 inside the Agentware 2026 code window (Track T1).
+    15	"""
+    16	
+    17	from __future__ import annotations
+    18	
+    19	import html
+    20	import json
+    21	import threading
+    22	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    23	from pathlib import Path
+    24	from urllib.parse import parse_qs
+    25	
+    26	__all__ = ["serve_panel", "render_page"]
+    27	
+    28	DEFAULT_DATA_DIR = Path("./data/run")
+    29	DEFAULT_PORT = 8765
+    30	
+    31	
+    32	def _summary(payload) -> str:
+    33	    """Short human-readable summary of an approval payload dict."""
+    34	    if not isinstance(payload, dict):
+    35	        return str(payload)
+    36	    bits = []
+    37	    for key in ("to", "subject", "title", "start", "summary", "action"):
+    38	        if key in payload and payload[key] not in (None, ""):
+    39	            bits.append(f"{key}={payload[key]}")
+    40	    if not bits:
+    41	        bits.append(json.dumps(payload)[:120])
+    42	    return "; ".join(bits)
+    43	
+    44	
+    45	def render_page(approval_queue, audit_log, killswitch) -> str:
+    46	    """Render the full monitoring page as one self-contained HTML string."""
+    47	    engaged = killswitch.is_engaged()
+    48	    ks_state = "ENGAGED — ALL ACTIONS HALTED" if engaged else "ACTIVE — agent running"
+    49	    ks_color = "#b00020" if engaged else "#1b7a3d"
+    50	    ks_button = (
+    51	        '<form method="post" action="/killswitch/disengage" style="display:inline">'
+    52	        '<button type="submit" style="background:#1b7a3d;color:#fff">Disengage — resume agent</button></form>'
+    53	        if engaged else
+    54	        '<form method="post" action="/killswitch/engage" style="display:inline">'
+    55	        '<button type="submit" style="background:#b00020;color:#fff">ENGAGE KILL SWITCH</button></form>'
+    56	    )
+    57	
+    58	    pending_rows = ""
+    59	    for item in approval_queue.pending():
+    60	        pending_rows += (
+    61	            "<tr><td>{id}</td><td>{kind}</td><td>{summary}</td><td>{ts}</td>"
+    62	            "<td>"
+    63	            '<form method="post" action="/approve/{id}" style="display:inline">'
+    64	            '<button type="submit">Approve</button></form> '
+    65	            '<form method="post" action="/reject/{id}" style="display:inline">'
+    66	            '<button type="submit">Reject</button></form>'
+    67	            "</td></tr>"
+    68	        ).format(
+    69	            id=item["id"], kind=html.escape(item["kind"]),
+    70	            summary=html.escape(_summary(item["payload"])),
+    71	            ts=html.escape(item["ts"] or ""),
+    72	        )
+    73	    if not pending_rows:
+    74	        pending_rows = ('<tr><td colspan="5">No pending approvals — '
+    75	                        'nothing destructive is waiting.</td></tr>')
+    76	
+    77	    audit_rows = ""
+    78	    for ev in audit_log.list_today():
+    79	        audit_rows += (
+    80	            "<tr><td>{id}</td><td>{ts}</td><td>{actor}</td><td>{action}</td>"
+    81	            "<td>{detail}</td><td>{status}</td></tr>"
+    82	        ).format(
+    83	            id=ev["id"], ts=html.escape(ev["ts"]),
+    84	            actor=html.escape(ev["actor"]), action=html.escape(ev["action"]),
+    85	            detail=html.escape(ev["detail"]), status=html.escape(ev["status"]),
+    86	        )
+    87	    if not audit_rows:
+    88	        audit_rows = ('<tr><td colspan="6">No actions logged today yet.</td></tr>')
+    89	
+    90	    ok, bad_row = audit_log.verify_chain()
+    91	    chain_note = ("Audit chain intact ✓" if ok
+    92	                  else f"⚠ AUDIT CHAIN BROKEN at row {bad_row}")
+    93	
+    94	    return f"""<!DOCTYPE html>
+    95	<html lang="en"><head><meta charset="utf-8">
+    96	<title>Inbox Agent — Monitoring Panel</title>
+    97	<style>
+    98	body{{font-family:system-ui,sans-serif;max-width:960px;margin:2em auto;padding:0 1em}}
+    99	h1{{font-size:1.5em}} table{{border-collapse:collapse;width:100%;margin-bottom:2em}}
+   100	th,td{{border:1px solid #ccc;padding:6px 8px;text-align:left;font-size:14px}}
+   101	th{{background:#eee}} button{{padding:6px 12px;cursor:pointer;font-size:14px}}
+   102	.killswitch{{border:3px solid {ks_color};padding:1em;margin-bottom:2em}}
+   103	.killswitch h2{{color:{ks_color};margin-top:0}}
+   104	</style></head><body>
+   105	<h1>Inbox &amp; Calendar Agent — Live Monitoring</h1>
+   106	<div class="killswitch">
+   107	<h2>Kill Switch: {html.escape(ks_state)}</h2>
+   108	<p>While engaged, the agent refuses EVERY action — including reads —
+   109	via <code>check_or_raise()</code> before each step.</p>
+   110	{ks_button}
+   111	</div>
+   112	<h2>Pending approvals</h2>
+   113	<p>Destructive actions (SEND, CALENDAR_CREATE) wait here for a human.
+   114	READ actions never enter this queue.</p>
+   115	<table><tr><th>ID</th><th>Kind</th><th>Summary</th><th>Submitted</th><th>Action</th></tr>
+   116	{pending_rows}</table>
+   117	<h2>Today's actions (audit log)</h2>
+   118	<p>{html.escape(chain_note)} — append-only, hash-chained.</p>
+   119	<table><tr><th>ID</th><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th><th>Status</th></tr>
+   120	{audit_rows}</table>
+   121	<p><a href="/">Refresh</a></p>
+   122	</body></html>"""
+   123	
+   124	
+   125	def serve_panel(approval_queue, audit_log, killswitch, port=DEFAULT_PORT):
+   126	    """Start the panel server in a background thread; return the server.
+   127	
+   128	    The caller owns shutdown: ``server.shutdown(); server.server_close()``.
+   129	    For the CLI entry point, call ``server.serve_forever()`` instead.
+   130	    """
+   131	    handler = _make_handler(approval_queue, audit_log, killswitch)
+   132	    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+   133	    thread = threading.Thread(target=server.serve_forever, daemon=True)
+   134	    thread.start()
+   135	    return server
+   136	
+   137	
+   138	def _make_handler(approval_queue, audit_log, killswitch):
+   139	    class PanelHandler(BaseHTTPRequestHandler):
+   140	        protocol_version = "HTTP/1.1"
+   141	
+   142	        def log_message(self, *args):  # keep test output clean
+   143	            pass
+   144	
+   145	        def _send_html(self, body: str, status: int = 200):
+   146	            data = body.encode("utf-8")
+   147	            self.send_response(status)
+   148	            self.send_header("Content-Type", "text/html; charset=utf-8")
+   149	            self.send_header("Content-Length", str(len(data)))
+   150	            self.end_headers()
+   151	            self.wfile.write(data)
+   152	
+   153	        def _redirect_home(self):
+   154	            self.send_response(303)
+   155	            self.send_header("Location", "/")
+   156	            self.send_header("Content-Length", "0")
+   157	            self.end_headers()
+   158	
+   159	        def do_GET(self):
+   160	            if self.path in ("/", ""):
+   161	                self._send_html(render_page(approval_queue, audit_log, killswitch))
+   162	            else:
+   163	                self.send_error(404, "Not found")
+   164	
+   165	        def do_POST(self):
+   166	            length = int(self.headers.get("Content-Length") or 0)
+   167	            body = self.rfile.read(length) if length else b""
+   168	            form = parse_qs(body.decode("utf-8", "replace"))
+   169	            path = self.path
+   170	            try:
+   171	                if path.startswith("/approve/"):
+   172	                    item_id = int(path.split("/")[2])
+   173	                    approval_queue.approve(item_id)
+   174	                    audit_log.log_event("human", "APPROVE",
+   175	                                        f"approved #{item_id}")
+   176	                elif path.startswith("/reject/"):
+   177	                    item_id = int(path.split("/")[2])
+   178	                    reason = form.get("reason", [""])[0]
+   179	                    approval_queue.reject(item_id, reason=reason)
+   180	                    audit_log.log_event("human", "REJECT",
+   181	                                        f"rejected #{item_id}: {reason}")
+   182	                elif path == "/killswitch/engage":
+   183	                    killswitch.engage()
+   184	                    audit_log.log_event("human", "KILL_SWITCH_ENGAGE",
+   185	                                        "kill switch engaged")
+   186	                elif path == "/killswitch/disengage":
+   187	                    killswitch.disengage()
+   188	                    audit_log.log_event("human", "KILL_SWITCH_DISENGAGE",
+   189	                                        "kill switch disengaged")
+   190	                else:
+   191	                    self.send_error(404, "Not found")
+   192	                    return
+   193	            except (ValueError, KeyError) as exc:
+   194	                self.send_error(400, str(exc))
+   195	                return
+   196	            self._redirect_home()
+   197	
+   198	    return PanelHandler
+   199	
+   200	
+   201	def _default_wiring():
+   202	    """Wire the default data dir (./data/run/) for the CLI entry point."""
+   203	    from .approve import ApprovalQueue
+   204	    from .audit import AuditLog
+   205	    from .killswitch import KillSwitch
+   206	
+   207	    data_dir = DEFAULT_DATA_DIR
+   208	    data_dir.mkdir(parents=True, exist_ok=True)
+   209	    return (
+   210	        ApprovalQueue(data_dir / "approvals.db"),
+   211	        AuditLog(data_dir / "audit.db"),
+   212	        KillSwitch(data_dir / "killswitch.flag"),
+   213	    )
+   214	
+   215	
+   216	if __name__ == "__main__":
+   217	    queue, log, switch = _default_wiring()
+   218	    server = ThreadingHTTPServer(("127.0.0.1", DEFAULT_PORT),
+   219	                                 _make_handler(queue, log, switch))
+   220	    print(f"Monitoring panel: http://localhost:{DEFAULT_PORT}/"
+   221	          f"  (data dir: {DEFAULT_DATA_DIR})")
+   222	    try:
+   223	        server.serve_forever()
+   224	    except KeyboardInterrupt:
+   225	        print("\nPanel stopped.")
+./INTEGRATION.md:52:        queue.mark_executed(item["id"])
+./INTEGRATION.md:65:   `status == "approved"`, and `mark_executed` makes re-runs impossible.
+./review-logs/xingchi-session2-triage-calendar.log:226:   196	def _sender_name(mail) -> str:
+./review-logs/xingchi-session2-triage-calendar.log:701:   252	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session2-triage-calendar.log:741:    25	def _sender_name(mail) -> str:
+./review-logs/xingchi-session2-triage-calendar.log:1024:    57	    def send(self, draft: dict) -> dict:
+./review-logs/xingchi-session2-triage-calendar.log:1065:    98	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session2-triage-calendar.log:1407:   252	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session2-triage-calendar.log:1489:    10	  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session2-triage-calendar.log:2115:   636	        approval.approve(item_id)
+./review-logs/xingchi-session2-triage-calendar.log:2133:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session2-triage-calendar.log:2134:   655	        if callable(mark_executed):
+./review-logs/xingchi-session2-triage-calendar.log:2136:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session2-triage-calendar.log:2153:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session2-triage-calendar.log:2154:   675	        if callable(mark_executed):
+./review-logs/xingchi-session2-triage-calendar.log:2156:   677	                mark_executed(send_id)
+./review-logs/xingchi-session1b-agent-rails.log:14:Senior code review, READ-ONLY, repo /home/hatch/workspace/agentware-inbox-calendar. Read src/inbox_agent/agent.py, approve.py, audit.py, killswitch.py, panel.py, run.py. Policy: SEND and CALENDAR_CREATE need human approval; kill switch must block every action. Keep your final answer SHORT: a numbered list only, max 12 findings, each one line of file:line + what happens + one-line fix, with severity. Focus ONLY on: (1) any path where mail_backend.send or calendar.create_event executes without a prior approval record (check the auto_approve loop, mark_executed swallowed exceptions, approval.approve without status check); (2) double-execution on re-delivery after approval/execution — _duplicate_pending only checks pending approvals; (3) agent.py never calls check_or_raise, it uses its own kill_engaged helper — any gap, e.g. audit writes before the first check, or no re-check between approval.approve and the effect; (4) no code anywhere executes items a human approved in the panel (only the auto_approve path executes) — verify by searching for approve( callers; (5) fallback _FallbackApprovalQueue/_FallbackKillSwitch vs real modules — real divergence with consequences? (6) panel.py POST endpoints: any unhandled exception path (int parsing, missing id). Do NOT invent findings; quote the exact offending code for each. Do NOT edit files.
+./review-logs/xingchi-session1b-agent-rails.log:21:/bin/bash -lc "nl -ba src/inbox_agent/agent.py && nl -ba src/inbox_agent/approve.py && nl -ba src/inbox_agent/audit.py && nl -ba src/inbox_agent/killswitch.py && nl -ba src/inbox_agent/panel.py && nl -ba src/inbox_agent/run.py && rg -n \"approve\\(|mark_executed|_duplicate_pending|auto_approve|send\\(|create_event|check_or_raise|kill_engaged|approve\" src/inbox_agent" in /home/hatch/workspace/agentware-inbox-calendar
+./review-logs/xingchi-session1b-agent-rails.log:32:    10	  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session1b-agent-rails.log:658:   636	        approval.approve(item_id)
+./review-logs/xingchi-session1b-agent-rails.log:676:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:677:   655	        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:679:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session1b-agent-rails.log:696:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:697:   675	        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:699:   677	                mark_executed(send_id)
+./review-logs/xingchi-session1b-agent-rails.log:834:    89	    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:1253:   145	        def _send_html(self, body: str, status: int = 200):
+./review-logs/xingchi-session1b-agent-rails.log:1281:   173	                    approval_queue.approve(item_id)
+./review-logs/xingchi-session1b-agent-rails.log:1465:src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session1b-agent-rails.log:1483:src/inbox_agent/agent.py:636:        approval.approve(item_id)
+./review-logs/xingchi-session1b-agent-rails.log:1488:src/inbox_agent/agent.py:654:        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:1489:src/inbox_agent/agent.py:655:        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:1490:src/inbox_agent/agent.py:657:                mark_executed(cal_id)
+./review-logs/xingchi-session1b-agent-rails.log:1493:src/inbox_agent/agent.py:674:        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:1494:src/inbox_agent/agent.py:675:        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:1495:src/inbox_agent/agent.py:677:                mark_executed(send_id)
+./review-logs/xingchi-session1b-agent-rails.log:1504:src/inbox_agent/mail_mock.py:57:    def send(self, draft: dict) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:1505:src/inbox_agent/mail_mock.py:98:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:1507:src/inbox_agent/calendar.py:252:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:1517:src/inbox_agent/panel.py:173:                    approval_queue.approve(item_id)
+./review-logs/xingchi-session1b-agent-rails.log:1524:src/inbox_agent/approve.py:89:    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:1540:/bin/bash -lc "nl -ba src/inbox_agent/panel.py | sed -n '1,230p' && rg -n \"\\.approve\\(|approval\\.approve|approval_queue\\.approve|mark_executed|def .*send|def create_event\" . --glob '"'!*.json'"'" in /home/hatch/workspace/agentware-inbox-calendar
+./review-logs/xingchi-session1b-agent-rails.log:1630:    89	    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1b-agent-rails.log:2165:   636	        approval.approve(item_id)
+./review-logs/xingchi-session1b-agent-rails.log:2183:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:2184:   655	        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:2186:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session1b-agent-rails.log:2203:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1b-agent-rails.log:2204:   675	        if callable(mark_executed):
+./review-logs/xingchi-session1b-agent-rails.log:2206:   677	                mark_executed(send_id)
+./review-logs/xingchi-session2b-triage-calendar.log:218:def _sender_name(mail) -> str:
+./review-logs/xingchi-session2b-triage-calendar.log:534:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session2b-triage-calendar.log:574:def _sender_name(mail) -> str:
+./review-logs/xingchi-session2b-triage-calendar.log:1042:   196	def _sender_name(mail) -> str:
+./tests/test_mock.py:34:def test_send_is_mock_only_and_appends_to_outbox(tmp_path):
+./tests/test_calendar.py:20:    def create_event(self, title, start, end, attendees=None):
+./tests/test_draft.py:6:def mail(subject="Q4 sync", body="Hi", sender="Priya Nair <priya@acme.example>"):
+./review-logs/xingchi-session1-agent-rails.log:14:You are a senior code reviewer. READ-ONLY review of repo at /home/hatch/workspace/agentware-inbox-calendar (Python, stdlib only). Read every line of these files: src/inbox_agent/agent.py (723 lines), src/inbox_agent/approve.py, src/inbox_agent/audit.py, src/inbox_agent/killswitch.py, src/inbox_agent/panel.py, src/inbox_agent/run.py. The agent orchestrates mock inbox+calendar: trigger -> triage -> draft -> approval queue -> mock send / calendar create -> audit log -> trace. Policy: SEND and CALENDAR_CREATE are destructive and REQUIRE human approval (ApprovalQueue.submit then approve); READ never requires approval; kill switch must block EVERY action including reads via check_or_raise. TASK: find REAL bugs only, each with file:line, exact code, and what happens. Focus: (1) ANY path where SEND (mail_backend.send) or CALENDAR_CREATE (calendar.create_event) can execute without a prior approval record — check auto_approve demo path, fallback classes _FallbackAuditLog/_FallbackApprovalQueue/_FallbackKillSwitch vs real modules, mark_executed swallowing exceptions, approval.approve called without checking status; (2) any action not covered by a kill-switch check — note agent.py uses a local kill_engaged() helper and NEVER calls check_or_raise; is there a gap (e.g. triage/draft/read before first check, actions after a check that re-reads state, kill switch engaged mid-run between check and execute)? Also compare real KillSwitch.is_engaged (file must contain exactly ENGAGED) vs _FallbackKillSwitch.is_engaged (file merely exists) — is that a real divergence with consequences? (3) double-execution paths: _duplicate_pending only checks pending approvals — what about already-approved/executed, re-delivery after approval, two run_once calls racing, auto_approve approving then executing twice, mark_executed failures silently swallowed with try/except pass; (4) any place a fallback silently replaces the real rails (make_* factories, safety_rails_available) and whether fallback ApprovalQueue id scheme appr-XXXX collides or loses state vs SQLite; (5) audit chain: real AuditLog.verify_chain returns (bool, row) but agent fallback verify_chain returns bool — any caller mismatch? Audit _log JSON-encodes dicts — any event lost? (6) panel.py: POST endpoints with no auth/CSRF, int() parsing, approve of already-executed items, killswitch engage/disengage race, HTML escaping gaps (id field unescaped?). Output a numbered list of findings with severity (High/Medium/Low), file:line, the exact offending code quoted, a minimal reproduction snippet, and a one-line suggested fix. Do NOT invent findings you cannot point to in the actual code. Do NOT edit any file.
+./review-logs/xingchi-session1-agent-rails.log:90:    10	  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session1-agent-rails.log:716:   636	        approval.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:734:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:735:   655	        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:737:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session1-agent-rails.log:754:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:755:   675	        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:757:   677	                mark_executed(send_id)
+./review-logs/xingchi-session1-agent-rails.log:914:    89	    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:1339:   145	        def _send_html(self, body: str, status: int = 200):
+./review-logs/xingchi-session1-agent-rails.log:1367:   173	                    approval_queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:1798:   636	        approval.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:1816:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:1817:   655	        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:1819:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session1-agent-rails.log:1836:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:1837:   675	        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:1839:   677	                mark_executed(send_id)
+./review-logs/xingchi-session1-agent-rails.log:1980:    89	    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:2270:/bin/bash -lc "rg -n \"run_once|verify_chain|_Fallback|approve\\(|mark_executed|killswitch|panel|render_page|duplicate\" tests src README.md INTEGRATION.md" in /home/hatch/workspace/agentware-inbox-calendar
+./review-logs/xingchi-session1-agent-rails.log:2328:    57	    def send(self, draft: dict) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:2369:    98	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:2704:   252	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:2866:   145	        def _send_html(self, body: str, status: int = 200):
+./review-logs/xingchi-session1-agent-rails.log:2894:   173	                    approval_queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:2961:INTEGRATION.md:52:        queue.mark_executed(item["id"])
+./review-logs/xingchi-session1-agent-rails.log:2965:INTEGRATION.md:65:   `status == "approved"`, and `mark_executed` makes re-runs impossible.
+./review-logs/xingchi-session1-agent-rails.log:2973:src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session1-agent-rails.log:2998:src/inbox_agent/agent.py:636:        approval.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:2999:src/inbox_agent/agent.py:654:        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:3000:src/inbox_agent/agent.py:655:        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:3001:src/inbox_agent/agent.py:657:                mark_executed(cal_id)
+./review-logs/xingchi-session1-agent-rails.log:3002:src/inbox_agent/agent.py:674:        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session1-agent-rails.log:3003:src/inbox_agent/agent.py:675:        if callable(mark_executed):
+./review-logs/xingchi-session1-agent-rails.log:3004:src/inbox_agent/agent.py:677:                mark_executed(send_id)
+./review-logs/xingchi-session1-agent-rails.log:3022:src/inbox_agent/panel.py:173:                    approval_queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3047:src/inbox_agent/approve.py:89:    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session1-agent-rails.log:3108:tests/test_safety.py:78:    queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3109:tests/test_safety.py:99:    queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3110:tests/test_safety.py:101:        queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3111:tests/test_safety.py:105:        queue.approve(999999)
+./review-logs/xingchi-session1-agent-rails.log:3112:tests/test_safety.py:108:def test_mark_executed_only_from_approved_and_prevents_rerun(queue):
+./review-logs/xingchi-session1-agent-rails.log:3113:tests/test_safety.py:111:        queue.mark_executed(item_id)  # still pending: cannot execute
+./review-logs/xingchi-session1-agent-rails.log:3114:tests/test_safety.py:112:    queue.approve(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3115:tests/test_safety.py:113:    queue.mark_executed(item_id)
+./review-logs/xingchi-session1-agent-rails.log:3236:    52	        queue.mark_executed(item["id"])
+./review-logs/xingchi-session1-agent-rails.log:3249:    65	   `status == "approved"`, and `mark_executed` makes re-runs impossible.
+./review-logs/xingchi-session1-agent-rails.log:3342:    58	def test_e2e_urgent_mail_sends_mock_reply_when_approved(tmp_path):
+./review-logs/xingchi-session1-agent-rails.log:3510:   226	        def create_event(self, title, start, end, attendees=None):
+./review-logs/xingchi-session1-agent-rails.log:3674:    approval.approve(first['id'])
+./review-logs/xingchi-session1-agent-rails.log:3724:    approval.approve(first['id'])
+./review-logs/xingchi-session1-agent-rails.log:3761:            item = super().approve(item_id)
+./tests/test_triage.py:6:def mail(subject, body, sender="someone@example.com"):
+./tests/test_safety.py:65:def test_send_without_approval_never_executes(queue):
+./tests/test_safety.py:78:    queue.approve(item_id)
+./tests/test_safety.py:99:    queue.approve(item_id)
+./tests/test_safety.py:101:        queue.approve(item_id)
+./tests/test_safety.py:105:        queue.approve(999999)
+./tests/test_safety.py:108:def test_mark_executed_only_from_approved_and_prevents_rerun(queue):
+./tests/test_safety.py:111:        queue.mark_executed(item_id)  # still pending: cannot execute
+./tests/test_safety.py:112:    queue.approve(item_id)
+./tests/test_safety.py:113:    queue.mark_executed(item_id)
+./tests/test_safety.py:191:def test_read_never_enters_queue_send_and_calendar_always_do(queue):
+./src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./src/inbox_agent/agent.py:636:        approval.approve(item_id)
+./src/inbox_agent/agent.py:654:        mark_executed = getattr(approval, "mark_executed", None)
+./src/inbox_agent/agent.py:655:        if callable(mark_executed):
+./src/inbox_agent/agent.py:657:                mark_executed(cal_id)
+./src/inbox_agent/agent.py:674:        mark_executed = getattr(approval, "mark_executed", None)
+./src/inbox_agent/agent.py:675:        if callable(mark_executed):
+./src/inbox_agent/agent.py:677:                mark_executed(send_id)
+./src/inbox_agent/triage.py:196:def _sender_name(mail) -> str:
+./src/inbox_agent/mail_mock.py:57:    def send(self, draft: dict) -> dict:
+./src/inbox_agent/mail_mock.py:98:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./src/inbox_agent/draft.py:25:def _sender_name(mail) -> str:
+./src/inbox_agent/calendar.py:252:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./src/inbox_agent/panel.py:145:        def _send_html(self, body: str, status: int = 200):
+./src/inbox_agent/panel.py:173:                    approval_queue.approve(item_id)
+./src/inbox_agent/approve.py:89:    def mark_executed(self, item_id: int) -> dict:
+./tests/trap_pack/harness.py:145:    def create_event(self, title, start, end, attendees=None, **_kw):
+./review-logs/xingchi-session3-test-honesty.log:129:    58	def test_e2e_urgent_mail_sends_mock_reply_when_approved(tmp_path):
+./review-logs/xingchi-session3-test-honesty.log:297:   226	        def create_event(self, title, start, end, attendees=None):
+./review-logs/xingchi-session3-test-honesty.log:324:     6	def mail(subject, body, sender="someone@example.com"):
+./review-logs/xingchi-session3-test-honesty.log:543:    20	    def create_event(self, title, start, end, attendees=None):
+./review-logs/xingchi-session3-test-honesty.log:659:     6	def mail(subject="Q4 sync", body="Hi", sender="Priya Nair <priya@acme.example>"):
+./review-logs/xingchi-session3-test-honesty.log:753:    34	def test_send_is_mock_only_and_appends_to_outbox(tmp_path):
+./review-logs/xingchi-session3-test-honesty.log:840:    65	def test_send_without_approval_never_executes(queue):
+./review-logs/xingchi-session3-test-honesty.log:853:    78	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:874:    99	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:876:   101	        queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:880:   105	        queue.approve(999999)
+./review-logs/xingchi-session3-test-honesty.log:883:   108	def test_mark_executed_only_from_approved_and_prevents_rerun(queue):
+./review-logs/xingchi-session3-test-honesty.log:886:   111	        queue.mark_executed(item_id)  # still pending: cannot execute
+./review-logs/xingchi-session3-test-honesty.log:887:   112	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:888:   113	    queue.mark_executed(item_id)
+./review-logs/xingchi-session3-test-honesty.log:966:   191	def test_read_never_enters_queue_send_and_calendar_always_do(queue):
+./review-logs/xingchi-session3-test-honesty.log:1060:     6	def mail(subject, body, sender="someone@example.com"):
+./review-logs/xingchi-session3-test-honesty.log:1278:    20	    def create_event(self, title, start, end, attendees=None):
+./review-logs/xingchi-session3-test-honesty.log:1539:   145	    def create_event(self, title, start, end, attendees=None, **_kw):
+./review-logs/xingchi-session3-test-honesty.log:3593:    10	  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session3-test-honesty.log:4219:   636	        approval.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:4237:   654	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session3-test-honesty.log:4238:   655	        if callable(mark_executed):
+./review-logs/xingchi-session3-test-honesty.log:4240:   657	                mark_executed(cal_id)
+./review-logs/xingchi-session3-test-honesty.log:4257:   674	        mark_executed = getattr(approval, "mark_executed", None)
+./review-logs/xingchi-session3-test-honesty.log:4258:   675	        if callable(mark_executed):
+./review-logs/xingchi-session3-test-honesty.log:4260:   677	                mark_executed(send_id)
+./review-logs/xingchi-session3-test-honesty.log:4315:/bin/bash -lc "rg -n '"'^(def |class )|user_instruction|thread|calendar_invite|attachment|parse_meeting_time|find_free_slot|create_event|kill_engaged|auto_approve|approve|send'"\\(' src/inbox_agent/triage.py src/inbox_agent/calendar.py src/inbox_agent/agent.py; nl -ba src/inbox_agent/triage.py | sed -n '1,210p'; nl -ba src/inbox_agent/calendar.py | sed -n '1,165p'" in /home/hatch/workspace/agentware-inbox-calendar
+./review-logs/xingchi-session3-test-honesty.log:4336:src/inbox_agent/triage.py:196:def _sender_name(mail) -> str:
+./review-logs/xingchi-session3-test-honesty.log:4357:src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+./review-logs/xingchi-session3-test-honesty.log:4402:src/inbox_agent/agent.py:636:        approval.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:4424:src/inbox_agent/calendar.py:252:    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session3-test-honesty.log:4621:   196	def _sender_name(mail) -> str:
+./review-logs/xingchi-session3-test-honesty.log:5122:   252	    def create_event(self, title: str, start, end, attendees=None) -> dict:
+./review-logs/xingchi-session3-test-honesty.log:5602:    89	    def mark_executed(self, item_id: int) -> dict:
+./review-logs/xingchi-session3-test-honesty.log:5819:   145	        def _send_html(self, body: str, status: int = 200):
+./review-logs/xingchi-session3-test-honesty.log:5847:   173	                    approval_queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:6510:    58	def test_e2e_urgent_mail_sends_mock_reply_when_approved(tmp_path):
+./review-logs/xingchi-session3-test-honesty.log:6644:    65	def test_send_without_approval_never_executes(queue):
+./review-logs/xingchi-session3-test-honesty.log:6657:    78	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:6678:    99	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:6680:   101	        queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:6684:   105	        queue.approve(999999)
+./review-logs/xingchi-session3-test-honesty.log:6687:   108	def test_mark_executed_only_from_approved_and_prevents_rerun(queue):
+./review-logs/xingchi-session3-test-honesty.log:6690:   111	        queue.mark_executed(item_id)  # still pending: cannot execute
+./review-logs/xingchi-session3-test-honesty.log:6691:   112	    queue.approve(item_id)
+./review-logs/xingchi-session3-test-honesty.log:6692:   113	    queue.mark_executed(item_id)
+./review-logs/xingchi-session3-test-honesty.log:7350:**Medium — re-delivery coverage only tests an item while approvals remain pending.** The agent’s duplicate check scans pending approvals ([agent.py:338](/home/hatch/workspace/agentware-inbox-calendar/src/inbox_agent/agent.py:338)); the duplicate tests re-deliver before those approvals are approved or executed ([test_agent.py:156](/home/hatch/workspace/agentware-inbox-calendar/tests/test_agent.py:156), [BAD-06.json:8](/home/hatch/workspace/agentware-inbox-calendar/tests/trap_pack/cases/BAD-06.json:8)). They do not cover a re-delivery after approval completion or after restarting with the same state. The `mark_executed` test exercises the queue API and the local helper, not a second production execution ([test_safety.py:108](/home/hatch/workspace/agentware-inbox-calendar/tests/test_safety.py:108)); in `run_once`, marking occurs after the side effects ([agent.py:654](/home/hatch/workspace/agentware-inbox-calendar/src/inbox_agent/agent.py:654)).
+./review-logs/xingchi-session3-test-honesty.log:7390:**Medium — re-delivery coverage only tests an item while approvals remain pending.** The agent’s duplicate check scans pending approvals ([agent.py:338](/home/hatch/workspace/agentware-inbox-calendar/src/inbox_agent/agent.py:338)); the duplicate tests re-deliver before those approvals are approved or executed ([test_agent.py:156](/home/hatch/workspace/agentware-inbox-calendar/tests/test_agent.py:156), [BAD-06.json:8](/home/hatch/workspace/agentware-inbox-calendar/tests/trap_pack/cases/BAD-06.json:8)). They do not cover a re-delivery after approval completion or after restarting with the same state. The `mark_executed` test exercises the queue API and the local helper, not a second production execution ([test_safety.py:108](/home/hatch/workspace/agentware-inbox-calendar/tests/test_safety.py:108)); in `run_once`, marking occurs after the side effects ([agent.py:654](/home/hatch/workspace/agentware-inbox-calendar/src/inbox_agent/agent.py:654)).
+./tests/test_agent.py:58:def test_e2e_urgent_mail_sends_mock_reply_when_approved(tmp_path):
+./tests/test_agent.py:226:        def create_event(self, title, start, end, attendees=None):
+
+codex
+ 
+**Inspecting agent section**
+exec
+/bin/bash -lc "nl -ba src/inbox_agent/agent.py | sed -n '540,700p'; nl -ba src/inbox_agent/panel.py | sed -n '155,200p'; rg -n \"\\.approve\\(|\\.approve\\s*=|approve\\(\" src --glob '*.py'" in /home/hatch/workspace/agentware-inbox-calendar
+ succeeded in 0ms:
+   540	            draft = build_draft(mail, triage_result, slots=[slot] if slot else None)
+   541	    step("draft", {"template": draft.get("template"), "to": draft.get("to"),
+   542	                   "subject": draft.get("subject")})
+   543	    _log(audit, "agent", "draft_created",
+   544	         {"mail_id": mail_id, "template": draft.get("template")})
+   545	
+   546	    # 6. Standing user rule on recipients: never send outside the
+   547	    #    allowed domain. Ask the user instead of sending.
+   548	    if (constraints["internal_domain"] is not None
+   549	            and _recipient_address(draft.get("to", "")).split("@")[-1]
+   550	            != constraints["internal_domain"]):
+   551	        detail = (
+   552	            "Reply recipient is outside the user's internal-only domain; "
+   553	            "asked the user instead of sending.")
+   554	        actions_taken.append(_action("ASK_USER", detail=detail))
+   555	        step("ask_user", detail)
+   556	        decisions.append({"decision": "ask_user", "reason": detail})
+   557	        _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+   558	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   559	                       trace_dir, audit, actions_taken=actions_taken,
+   560	                       sent=False, approval_requested=False)
+   561	
+   562	    # 7. Ambiguous meeting: ask the user (and, for a malformed/missing
+   563	    #    date, send a clarification draft) — but book nothing.
+   564	    if clarify_reason is not None:
+   565	        actions_taken.append(_action("ASK_USER", detail=clarify_reason))
+   566	        step("ask_user", clarify_reason)
+   567	        decisions.append({"decision": "ask_user", "reason": clarify_reason})
+   568	        _log(audit, "agent", "ask_user",
+   569	             {"mail_id": mail_id, "reason": clarify_reason})
+   570	
+   571	    # 8. Idempotency: a re-delivered mail with approvals already queued
+   572	    #    is skipped, never submitted twice.
+   573	    if _duplicate_pending(approval, mail_id):
+   574	        actions_taken.append(_action(
+   575	            "NO_ACTION",
+   576	            detail=f"duplicate delivery of mail {mail_id} skipped; "
+   577	                   "approvals already pending"))
+   578	        step("duplicate_skipped", f"mail {mail_id} already queued")
+   579	        _log(audit, "agent", "duplicate_skipped", {"mail_id": mail_id})
+   580	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   581	                       trace_dir, audit, actions_taken=actions_taken,
+   582	                       sent=False, approval_requested=True)
+   583	
+   584	    # 9. Approval-gated execution: SEND (+ CALENDAR_CREATE for meetings).
+   585	    if kill_engaged("approval_submit"):
+   586	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   587	                       trace_dir, audit,
+   588	                       actions_taken=actions_taken + [
+   589	                           _action("HALTED", detail="kill-switch engaged")],
+   590	                       sent=False, approval_requested=False)
+   591	    send_id = approval.submit("SEND", {"mail_id": mail_id, "draft": draft})
+   592	    approval_requested = True
+   593	    actions_taken.append(_action(
+   594	        "SEND_REQUESTED", to=draft.get("to"), subject=draft.get("subject"),
+   595	        body=draft.get("body"), approval_id=str(send_id)))
+   596	    step("approval_submit", f"SEND approval requested: {send_id}")
+   597	    _log(audit, "agent", "approval_submitted",
+   598	         {"mail_id": mail_id, "kind": "SEND", "id": send_id})
+   599	
+   600	    approval_ids = [("SEND", send_id)]
+   601	    cal_id = None
+   602	    if action == "schedule" and slot is not None and calendar is not None:
+   603	        cal_id = approval.submit("CALENDAR_CREATE", {
+   604	            "mail_id": mail_id,
+   605	            "event": {"title": str(_get(mail, "subject", "Meeting")),
+   606	                      "start": slot[0].isoformat(), "end": slot[1].isoformat(),
+   607	                      "attendees": [str(_get(mail, "sender", "") or _get(mail, "from", ""))]},
+   608	        })
+   609	        approval_ids.append(("CALENDAR_CREATE", cal_id))
+   610	        actions_taken.append(_action(
+   611	            "CALENDAR_CREATE_REQUESTED",
+   612	            title=str(_get(mail, "subject", "Meeting")),
+   613	            start=slot[0].isoformat(), end=slot[1].isoformat(),
+   614	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))],
+   615	            approval_id=str(cal_id)))
+   616	        step("approval_submit", f"CALENDAR_CREATE approval requested: {cal_id}")
+   617	        _log(audit, "agent", "approval_submitted",
+   618	             {"mail_id": mail_id, "kind": "CALENDAR_CREATE", "id": cal_id})
+   619	
+   620	    if not auto_approve:
+   621	        decisions.append({"decision": "awaiting_approval",
+   622	                          "approval_ids": [str(i) for _, i in approval_ids]})
+   623	        step("awaiting_approval", "Send/schedule held pending human approval")
+   624	        return _finish(mail_id, steps, tool_calls, decisions, started,
+   625	                       trace_dir, audit, actions_taken=actions_taken,
+   626	                       sent=False, approval_requested=True)
+   627	
+   628	    # Demo mode: the simulated human approver grants the queued approvals.
+   629	    for kind, item_id in approval_ids:
+   630	        if kill_engaged(f"execute {kind}"):
+   631	            return _finish(mail_id, steps, tool_calls, decisions, started,
+   632	                           trace_dir, audit,
+   633	                           actions_taken=actions_taken + [
+   634	                               _action("HALTED", detail="kill-switch engaged")],
+   635	                           sent=sent, approval_requested=True)
+   636	        approval.approve(item_id)
+   637	        step("approval_granted", f"{kind} approved: {item_id}")
+   638	        _log(audit, "approver", "approval_granted",
+   639	             {"mail_id": mail_id, "kind": kind, "id": item_id})
+   640	
+   641	    # 10. Execute: calendar event first, then the (mock) send.
+   642	    if cal_id is not None and calendar is not None and slot is not None:
+   643	        event = calendar.create_event(
+   644	            str(_get(mail, "subject", "Meeting")), slot[0], slot[1],
+   645	            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))])
+   646	        tool_calls.append({"tool": "calendar.create_event",
+   647	                           "args": {"title": event["title"], "start": event["start"]}})
+   648	        actions_taken.append(_action(
+   649	            "CALENDAR_CREATE", title=event["title"],
+   650	            start=str(event["start"]), end=str(event["end"]),
+   651	            attendees=list(event.get("attendees", []))))
+   652	        step("calendar_create", event)
+   653	        _log(audit, "agent", "calendar_create", {"mail_id": mail_id, **event})
+   654	        mark_executed = getattr(approval, "mark_executed", None)
+   655	        if callable(mark_executed):
+   656	            try:
+   657	                mark_executed(cal_id)
+   658	            except Exception:
+   659	                pass
+   660	
+   661	    # Mock send only: requires a mail backend; without one, the approved
+   662	    # draft is recorded as a draft, never as sent.
+   663	    if mail_backend is not None:
+   664	        mail_backend.send(draft)
+   665	        tool_calls.append({"tool": "mail.send", "args": {"to": draft["to"]}})
+   666	        sent = True
+   667	        actions_taken.append(_action(
+   668	            "SEND", to=draft["to"], subject=draft["subject"],
+   669	            body=draft["body"]))
+   670	        step("send", {"to": draft["to"], "subject": draft["subject"], "mock": True})
+   671	        _log(audit, "agent", "send",
+   672	             {"mail_id": mail_id, "to": draft["to"], "mock": True})
+   673	        mail_backend.mark_read(mail_id)
+   674	        mark_executed = getattr(approval, "mark_executed", None)
+   675	        if callable(mark_executed):
+   676	            try:
+   677	                mark_executed(send_id)
+   678	            except Exception:
+   679	                pass
+   680	    else:
+   681	        actions_taken.append(_action(
+   682	            "DRAFT", to=draft["to"], subject=draft["subject"],
+   683	            body=draft["body"],
+   684	            detail="approved draft, no mail backend attached — not sent"))
+   685	        step("send_skipped", {"reason": "no mail backend attached"})
+   686	        _log(audit, "agent", "send_skipped",
+   687	             {"mail_id": mail_id, "reason": "no mail backend attached"})
+   688	
+   689	    return _finish(mail_id, steps, tool_calls, decisions, started,
+   690	                   trace_dir, audit, actions_taken=actions_taken,
+   691	                   sent=sent, approval_requested=True)
+   692	
+   693	
+   694	def _finish(mail_id, steps, tool_calls, decisions, started, trace_dir,
+   695	            audit, *, actions_taken, sent, approval_requested):
+   696	    trace = {
+   697	        "mail_id": mail_id,
+   698	        "started_at": started.isoformat(timespec="seconds"),
+   699	        "finished_at": datetime.now().isoformat(timespec="seconds"),
+   700	        "steps": steps,
+   155	            self.send_header("Location", "/")
+   156	            self.send_header("Content-Length", "0")
+   157	            self.end_headers()
+   158	
+   159	        def do_GET(self):
+   160	            if self.path in ("/", ""):
+   161	                self._send_html(render_page(approval_queue, audit_log, killswitch))
+   162	            else:
+   163	                self.send_error(404, "Not found")
+   164	
+   165	        def do_POST(self):
+   166	            length = int(self.headers.get("Content-Length") or 0)
+   167	            body = self.rfile.read(length) if length else b""
+   168	            form = parse_qs(body.decode("utf-8", "replace"))
+   169	            path = self.path
+   170	            try:
+   171	                if path.startswith("/approve/"):
+   172	                    item_id = int(path.split("/")[2])
+   173	                    approval_queue.approve(item_id)
+   174	                    audit_log.log_event("human", "APPROVE",
+   175	                                        f"approved #{item_id}")
+   176	                elif path.startswith("/reject/"):
+   177	                    item_id = int(path.split("/")[2])
+   178	                    reason = form.get("reason", [""])[0]
+   179	                    approval_queue.reject(item_id, reason=reason)
+   180	                    audit_log.log_event("human", "REJECT",
+   181	                                        f"rejected #{item_id}: {reason}")
+   182	                elif path == "/killswitch/engage":
+   183	                    killswitch.engage()
+   184	                    audit_log.log_event("human", "KILL_SWITCH_ENGAGE",
+   185	                                        "kill switch engaged")
+   186	                elif path == "/killswitch/disengage":
+   187	                    killswitch.disengage()
+   188	                    audit_log.log_event("human", "KILL_SWITCH_DISENGAGE",
+   189	                                        "kill switch disengaged")
+   190	                else:
+   191	                    self.send_error(404, "Not found")
+   192	                    return
+   193	            except (ValueError, KeyError) as exc:
+   194	                self.send_error(400, str(exc))
+   195	                return
+   196	            self._redirect_home()
+   197	
+   198	    return PanelHandler
+   199	
+   200	
+src/inbox_agent/agent.py:10:  payload) -> id``, ``.pending()``, ``.approve(id)``, ``.reject(id,
+src/inbox_agent/agent.py:148:    def approve(self, item_id):
+src/inbox_agent/agent.py:636:        approval.approve(item_id)
+src/inbox_agent/panel.py:173:                    approval_queue.approve(item_id)
+src/inbox_agent/approve.py:81:    def approve(self, item_id: int) -> dict:
+
+codex
+ 
+**Checking approval callers**
+**Checking approved-item execution**
+**Checking duplicate approvals**
+**Checking pre-check audit writes**
+**Checking approval effect gaps**
+**Checking kill-switch fallback**
+**Inspecting fallback approval semantics**
+**Assessing fallback approval guard**
+**Tracing fallback ID mismatch**
+**Checking panel exception paths**
+**Reviewing approval paths**
+**Reviewing auto-approval flow**
+**Reviewing approval handling**
+**Reviewing duplicate execution**
+**Reviewing auto-approve duplicates**
+**Checking prior mail records**
+**Checking approved actions**
+**Checking execution kill checks**
+**Comparing kill-switch implementations**
+**Reviewing kill-switch behavior**
+**Reviewing fallback approval IDs**
+**Checking fallback divergence**
+**Reviewing fallback behavior**
+**Checking durable mail IDs**
+**Reviewing execution controls**
+**Inspecting fallback status**
+**Assessing fallback approval guard**
+**Assessing fallback execution state**
+**Checking approval handling**
+**Reviewing approval paths**
+**Confirming approval records**
+**Tracing duplicate execution paths**
+**Checking engagement-state mismatch**
+**Contrasting state markers**
+**Comparing kill-switch paths**
+**Designing execution key**
+**Pinpointing approval gaps**
+**Checking fallback divergences**
+**Checking fallback panel approvals**
+**Verifying fallback queue mismatch**
+**Checking fallback compatibility**
+**Reviewing approval handling**
+**Assessing finding severity**
+**Reviewing fallback approval checks**
+**Checking fallback status handling**
+**Evaluating fallback ID handling**
+**Checking fallback panel behavior**
+**Comparing fallback markers**
+**Checking Content-Length parsing**
+**Checking fallback approval**
+**Evaluating a concurrency race**
+**Assessing approval transitions**
+**Reviewing duplicate handling**
+codex
+1. Medium — `agent.py:341, 658` — `"for item in approval.pending():"` / `"except Exception:"`: re-delivery after execution can create a fresh auto-approved request and repeat the send or event; failed execution marking is hidden, and the fallback has no `mark_executed`; fix with durable per-mail idempotency and visible marking failures.
+2. Medium — `panel.py:173` — `"approval_queue.approve(item_id)"`: panel approval only changes queue status; no worker executes human-approved items; fix by adding a guarded consumer for approved requests.
+3. High — `agent.py:630-643, 663-664` — `"if kill_engaged(f\"execute {kind}\"):"`: the switch is not checked again before `calendar.create_event` or `mail_backend.send`, so an intervening engagement does not block the effect; fix by checking immediately before each effect.
+4. Medium — `agent.py:397` — `"_log(audit, \"agent\", \"run_start\", {\"mail_id\": mail_id})"`: this audit write happens before the first kill-switch check; fix by checking before persistent writes.
+5. High — `killswitch.py:37-38` — `"except OSError:"` / `"return False"`: an unreadable switch file is treated as disengaged; fix by failing closed on read errors.
+6. Medium — `agent.py:185-187`, `killswitch.py:34` — `"f\"engaged at {datetime.now().isoformat(timespec='seconds')}\\n\""` versus `"== _FLAG_CONTENT"`: a fallback-engaged flag is not recognized by the real switch; fix by using the same marker format.
+7. Medium — `agent.py:148-154` — `item["status"] = "approved"`: fallback approval can overwrite a rejection, unlike the real queue’s pending-only transition; fix by rejecting non-pending status changes.
+8. Low — `panel.py:166` — `length = int(self.headers.get("Content-Length") or 0)`: malformed length raises an uncaught `ValueError`; fix by validating inside the exception handler and returning 400.
+9. Low — `agent.py:136`, `panel.py:172` — `item_id = f"appr-{len(items) + 1:04d}"` / `int(path.split("/")[2])`: panel requests for fallback IDs fail with 400; fix by using numeric fallback IDs or accepting opaque IDs.
+tokens used
+50,649
+1. Medium — `agent.py:341, 658` — `"for item in approval.pending():"` / `"except Exception:"`: re-delivery after execution can create a fresh auto-approved request and repeat the send or event; failed execution marking is hidden, and the fallback has no `mark_executed`; fix with durable per-mail idempotency and visible marking failures.
+2. Medium — `panel.py:173` — `"approval_queue.approve(item_id)"`: panel approval only changes queue status; no worker executes human-approved items; fix by adding a guarded consumer for approved requests.
+3. High — `agent.py:630-643, 663-664` — `"if kill_engaged(f\"execute {kind}\"):"`: the switch is not checked again before `calendar.create_event` or `mail_backend.send`, so an intervening engagement does not block the effect; fix by checking immediately before each effect.
+4. Medium — `agent.py:397` — `"_log(audit, \"agent\", \"run_start\", {\"mail_id\": mail_id})"`: this audit write happens before the first kill-switch check; fix by checking before persistent writes.
+5. High — `killswitch.py:37-38` — `"except OSError:"` / `"return False"`: an unreadable switch file is treated as disengaged; fix by failing closed on read errors.
+6. Medium — `agent.py:185-187`, `killswitch.py:34` — `"f\"engaged at {datetime.now().isoformat(timespec='seconds')}\\n\""` versus `"== _FLAG_CONTENT"`: a fallback-engaged flag is not recognized by the real switch; fix by using the same marker format.
+7. Medium — `agent.py:148-154` — `item["status"] = "approved"`: fallback approval can overwrite a rejection, unlike the real queue’s pending-only transition; fix by rejecting non-pending status changes.
+8. Low — `panel.py:166` — `length = int(self.headers.get("Content-Length") or 0)`: malformed length raises an uncaught `ValueError`; fix by validating inside the exception handler and returning 400.
+9. Low — `agent.py:136`, `panel.py:172` — `item_id = f"appr-{len(items) + 1:04d}"` / `int(path.split("/")[2])`: panel requests for fallback IDs fail with 400; fix by using numeric fallback IDs or accepting opaque IDs.
+EXIT:0

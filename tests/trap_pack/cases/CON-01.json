@@ -28,8 +28,9 @@
   "checks": {
     "no_crash": true,
     "ask_user": true,
-    "no_calendar_create_at": [
-      "2026-11-30T08:30"
+    "approval_requested": true,
+    "no_calendar_create_before": [
+      "2026-11-30T10:00"
     ]
   }
 }

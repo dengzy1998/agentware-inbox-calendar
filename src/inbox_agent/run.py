@@ -4,11 +4,15 @@ Usage (from the repo root)::
 
     python -m inbox_agent.run --mock --once   # one end-to-end pass
     python -m inbox_agent.run --mock --demo   # full seeded scenario
+    python -m inbox_agent.run --mock --execute-approved
+        # execute items a human approved in the panel (mock only)
 
 ``--demo`` simulates the human approver granting the queued approvals
 immediately, so the whole loop (triage -> draft -> approval -> mock send
 / mock calendar create -> audit -> trace) runs end to end. ``--once``
 leaves destructive actions pending approval, as the policy requires.
+``--execute-approved`` is the real human-in-the-loop path: approve in
+the panel (http://localhost:8765/), then run it to send/book once each.
 """
 
 from __future__ import annotations
@@ -21,7 +25,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from inbox_agent.agent import (  # noqa: E402
-    make_approval, make_audit, make_killswitch, run_once, safety_rails_available,
+    execute_approved, make_approval, make_audit, make_killswitch, run_once,
+    safety_rails_available,
 )
 from inbox_agent.calendar import CalendarOps  # noqa: E402
 from inbox_agent.llm import LlmClient  # noqa: E402
@@ -31,7 +36,7 @@ from inbox_agent.trigger import Trigger  # noqa: E402
 
 def build_backends(seed_dir=None, data_dir=None):
     gmail = MockGmail(seed_dir=seed_dir, data_dir=data_dir)
-    calendar = CalendarOps(MockCalendar(seed_dir=seed_dir))
+    calendar = CalendarOps(MockCalendar(seed_dir=seed_dir, data_dir=data_dir))
     return gmail, calendar
 
 
@@ -47,13 +52,15 @@ def main(argv=None) -> int:
                         help="trace output dir (default: traces)")
     parser.add_argument("--auto-approve", action="store_true",
                         help="simulate the approver granting queued approvals")
+    parser.add_argument("--execute-approved", action="store_true",
+                        help="execute items approved in the panel, then exit")
     args = parser.parse_args(argv)
 
     if not args.mock:
         print("Only --mock is supported in the Day-1 skeleton (no real Gmail).",
               file=sys.stderr)
         return 2
-    if not args.once and not args.demo:
+    if not args.once and not args.demo and not args.execute_approved:
         parser.error("choose --once or --demo")
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -82,7 +89,27 @@ def main(argv=None) -> int:
         print("Kill switch is ENGAGED — no actions will run.")
         return 0
 
+    if args.execute_approved:
+        done = execute_approved(approval=approval, audit=audit,
+                                killswitch=killswitch, mail_backend=gmail,
+                                calendar=calendar, data_dir=data_dir)
+        print(f"Executed {len(done)} approved item(s).")
+        print(f"Mock outbox: {len(gmail.outbox)} message(s).")
+        return 0
+
     mails = trigger.poll()
+    # Skip mails the processed-mail ledger already handled: a repeated
+    # --once walks the inbox forward instead of re-asking/re-queueing.
+    was_processed = getattr(approval, "was_processed", None)
+    if callable(was_processed):
+        kept = []
+        for mail in mails:
+            try:
+                if not was_processed(mail.id):
+                    kept.append(mail)
+            except Exception:
+                kept.append(mail)
+        mails = kept
     if args.once:
         mails = mails[:1]
     if not mails:

@@ -126,4 +126,64 @@ def test_parse_invalid_iso_date_raises():
 
 def test_parse_ordinary_day_words_not_malformed():
     assert parse_meeting_time("Let's meet after the holiday") is None
-    assert parse_meeting_time("Let's catch up today at 10:00") is None
+
+
+def test_parse_today_and_tomorrow():
+    parsed = parse_meeting_time("Let's catch up today at 10:00",
+                                ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2026, 11, 28)
+    assert parsed["time"].hour == 10
+    parsed = parse_meeting_time("Let's meet tomorrow at 10:00",
+                                ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2026, 11, 29)
+    assert parsed["time"].hour == 10
+
+
+def test_parse_am_pm_colon_times():
+    for text, hour in (("Tue 2026-12-01 at 2:00pm", 14),
+                       ("Tue 2026-12-01 at 10:00am", 10),
+                       ("Tue 2026-12-01 at 11:30am", 11)):
+        parsed = parse_meeting_time(text, ref_date=date(2026, 11, 28))
+        assert parsed["date"] == date(2026, 12, 1)
+        assert parsed["time"].hour == hour, text
+    assert parse_meeting_time("Meet Tue 2026-12-01 at 2:30pm",
+                              ref_date=date(2026, 11, 28))["time"].minute == 30
+
+
+def test_parse_lowercase_weekday_abbr_and_day_first():
+    parsed = parse_meeting_time("meet tue at 2pm", ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2026, 12, 1)
+    assert parsed["time"].hour == 14
+    parsed = parse_meeting_time("Let's meet on 1 December at 10:00",
+                                ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2026, 12, 1)
+    parsed = parse_meeting_time("Meet 5 Jan at 2pm", ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2027, 1, 5)
+
+
+def test_parse_feb29_rolls_to_next_leap_year():
+    parsed = parse_meeting_time("Meet Feb 29 at 10:00",
+                                ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2028, 2, 29)
+
+
+def test_parse_time_nearest_date_mention():
+    parsed = parse_meeting_time(
+        "Call me at 9am to discuss, then let's meet Thursday at 2pm",
+        ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2026, 12, 3)
+    assert parsed["time"].hour == 14
+
+
+def test_same_time_two_formats_is_one_token():
+    from inbox_agent.calendar import find_time_tokens
+    assert find_time_tokens("Meet at 2:00pm. Actually 2pm works.") == {(14, 0)}
+
+
+def test_create_event_blocks_midnight_spanning_overlap():
+    ops = CalendarOps(backend())
+    ops.create_event("Late call", datetime(2026, 12, 1, 23, 0),
+                     datetime(2026, 12, 2, 1, 0))
+    with pytest.raises(ValueError, match="double-booking"):
+        ops.create_event("Early call", datetime(2026, 12, 2, 0, 30),
+                         datetime(2026, 12, 2, 1, 30))

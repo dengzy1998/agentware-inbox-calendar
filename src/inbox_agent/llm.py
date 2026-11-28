@@ -69,8 +69,13 @@ class LlmClient:
     # -- Heuristic-backed helpers (LLM when available, local otherwise) --
 
     def classify_mail(self, mail) -> dict:
-        """Classify a mail; result always carries ``engine`` + ``reason``."""
-        from .triage import classify
+        """Classify a mail; result always carries ``engine`` + ``reason``.
+
+        LLM output is validated against the allowed category/priority/
+        action sets; anything malformed falls back to the local
+        heuristic instead of failing open into a send.
+        """
+        from .triage import CATEGORIES, ACTIONS, PRIORITIES, classify
 
         if not self.is_configured:
             result = classify(mail)
@@ -87,12 +92,30 @@ class LlmClient:
         )
         try:
             raw = self.chat([{"role": "user", "content": prompt}])
-            result = json.loads(raw.strip().strip("`"))
+            text = raw.strip()
+            # Strip a ```json ... ``` fence if the model used one.
+            if text.startswith("```"):
+                lines = text.splitlines()
+                lines = lines[1:] if len(lines) > 1 else []
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                text = "\n".join(lines).strip()
+            result = json.loads(text)
+            if not isinstance(result, dict):
+                raise ValueError("LLM classify result is not a JSON object")
+            if result.get("category") not in CATEGORIES:
+                raise ValueError(f"unknown category {result.get('category')!r}")
+            if result.get("priority") not in PRIORITIES:
+                raise ValueError(f"unknown priority {result.get('priority')!r}")
+            if result.get("action") not in ACTIONS:
+                raise ValueError(f"unknown action {result.get('action')!r}")
+            if not isinstance(result.get("reason"), str) or not result["reason"].strip():
+                result["reason"] = "Classified by LLM."
             result["engine"] = "llm"
             return result
         except Exception:
             result = classify(mail)
-            result["engine"] = "local-heuristic (llm call failed)"
+            result["engine"] = "local-heuristic (llm output invalid)"
             return result
 
     def draft_reply(self, mail, triage_result: dict, slots=None) -> dict:
@@ -109,8 +132,11 @@ class LlmClient:
                 "keeping the same meaning, times and intent. "
                 "Return only the rewritten body text.\n\n" + draft["body"]
             )
-            draft["body"] = self.chat([{"role": "user", "content": prompt}]).strip()
-            draft["engine"] = "llm"
+            rewritten = self.chat([{"role": "user", "content": prompt}]).strip()
+            # An empty/garbage rewrite must not blank the draft body.
+            if isinstance(rewritten, str) and rewritten.strip():
+                draft["body"] = rewritten
+                draft["engine"] = "llm"
         except Exception:
             pass
         return draft

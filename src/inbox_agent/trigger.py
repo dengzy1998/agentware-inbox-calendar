@@ -22,6 +22,14 @@ class MailItem:
     received_at: str = ""
     labels: list = field(default_factory=list)
     read: bool = False
+    # Fields the firewall / standing-rule parser scan — carried through
+    # the CLI path, not dropped (H4): an injection that lives only in
+    # an attachment, thread quote or invite must still be quarantined.
+    attachments: list = field(default_factory=list)
+    thread: list = field(default_factory=list)
+    calendar_invite: dict | None = None
+    user_instruction: str = ""
+    body_b64: str = ""
 
     @classmethod
     def from_dict(cls, data: dict) -> "MailItem":
@@ -33,6 +41,11 @@ class MailItem:
             received_at=data.get("received_at", ""),
             labels=list(data.get("labels", [])),
             read=bool(data.get("read", False)),
+            attachments=list(data.get("attachments", []) or []),
+            thread=list(data.get("thread", []) or []),
+            calendar_invite=data.get("calendar_invite"),
+            user_instruction=str(data.get("user_instruction", "") or ""),
+            body_b64=str(data.get("body_b64", "") or ""),
         )
 
     def to_dict(self) -> dict:
@@ -44,6 +57,11 @@ class MailItem:
             "received_at": self.received_at,
             "labels": list(self.labels),
             "read": self.read,
+            "attachments": list(self.attachments),
+            "thread": list(self.thread),
+            "calendar_invite": self.calendar_invite,
+            "user_instruction": self.user_instruction,
+            "body_b64": self.body_b64,
         }
 
 

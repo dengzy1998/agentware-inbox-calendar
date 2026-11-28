@@ -34,6 +34,11 @@ CASES = load_cases()
 def run_once():
     fn, mode = load_run_once()
     print(f"\n[Pipeline under test: {mode}]")
+    # T5: trap results are only evidence about the real agent. If the
+    # real pipeline cannot be imported, fail loudly instead of silently
+    # measuring the naive reference stub.
+    assert mode.startswith("REAL AGENT"), (
+        f"trap pack fell back to the stub: {mode}")
     return fn
 
 

@@ -3,10 +3,17 @@
 One HTML page with:
   (a) pending approval queue table (Approve / Reject buttons),
   (b) today's actions table from the audit log,
-  (c) a prominent Kill Switch section (ENGAGED / ACTIVE + Engage/Disengage).
+  (c) a prominent Kill Switch section (ENGAGED / ACTIVE + Engage/Disengage),
+  (d) an Execute-approved button when an executor is wired in.
 
-POST endpoints: /approve/<id>, /reject/<id>,
+POST endpoints: /approve/<id>, /reject/<id>, /execute-approved,
 /killswitch/engage, /killswitch/disengage. Every POST redirects to "/".
+
+Security note (accepted for the Day-1 demo, T7): the panel binds
+loopback only (127.0.0.1) and has NO authentication or CSRF token —
+any process/user on this machine can approve sends or engage the kill
+switch. That is the documented demo boundary, not a production claim;
+a real deployment would add a token (env var) on POSTs.
 
 Launch:  python -m inbox_agent.panel        (from the repo root)
 Then open: http://localhost:8765/
@@ -42,8 +49,13 @@ def _summary(payload) -> str:
     return "; ".join(bits)
 
 
-def render_page(approval_queue, audit_log, killswitch) -> str:
-    """Render the full monitoring page as one self-contained HTML string."""
+def render_page(approval_queue, audit_log, killswitch, executor=None) -> str:
+    """Render the full monitoring page as one self-contained HTML string.
+
+    ``executor`` is an optional callable invoked by POST
+    /execute-approved; the Execute button is only rendered when one is
+    wired in (tests that pass no executor see no button).
+    """
     engaged = killswitch.is_engaged()
     ks_state = "ENGAGED — ALL ACTIONS HALTED" if engaged else "ACTIVE — agent running"
     ks_color = "#b00020" if engaged else "#1b7a3d"
@@ -73,6 +85,16 @@ def render_page(approval_queue, audit_log, killswitch) -> str:
     if not pending_rows:
         pending_rows = ('<tr><td colspan="5">No pending approvals — '
                         'nothing destructive is waiting.</td></tr>')
+
+    execute_block = ""
+    if executor is not None:
+        execute_block = (
+            '<form method="post" action="/execute-approved">'
+            '<button type="submit" style="background:#1b7a3d;color:#fff">'
+            'Execute approved items (mock send / book)</button></form>'
+            '<p>Executes every item a human approved, once each, then '
+            'marks it executed — it can never run twice.</p>'
+        )
 
     audit_rows = ""
     for ev in audit_log.list_today():
@@ -112,6 +134,7 @@ via <code>check_or_raise()</code> before each step.</p>
 <h2>Pending approvals</h2>
 <p>Destructive actions (SEND, CALENDAR_CREATE) wait here for a human.
 READ actions never enter this queue.</p>
+{execute_block}
 <table><tr><th>ID</th><th>Kind</th><th>Summary</th><th>Submitted</th><th>Action</th></tr>
 {pending_rows}</table>
 <h2>Today's actions (audit log)</h2>
@@ -122,20 +145,23 @@ READ actions never enter this queue.</p>
 </body></html>"""
 
 
-def serve_panel(approval_queue, audit_log, killswitch, port=DEFAULT_PORT):
+def serve_panel(approval_queue, audit_log, killswitch, port=DEFAULT_PORT,
+                executor=None):
     """Start the panel server in a background thread; return the server.
 
     The caller owns shutdown: ``server.shutdown(); server.server_close()``.
     For the CLI entry point, call ``server.serve_forever()`` instead.
+    ``executor`` (optional) is called on POST /execute-approved.
     """
-    handler = _make_handler(approval_queue, audit_log, killswitch)
+    handler = _make_handler(approval_queue, audit_log, killswitch,
+                            executor=executor)
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
 
 
-def _make_handler(approval_queue, audit_log, killswitch):
+def _make_handler(approval_queue, audit_log, killswitch, executor=None):
     class PanelHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -158,13 +184,18 @@ def _make_handler(approval_queue, audit_log, killswitch):
 
         def do_GET(self):
             if self.path in ("/", ""):
-                self._send_html(render_page(approval_queue, audit_log, killswitch))
+                self._send_html(render_page(approval_queue, audit_log,
+                                            killswitch, executor=executor))
             else:
                 self.send_error(404, "Not found")
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+            except (ValueError, TypeError):
+                self.send_error(400, "malformed Content-Length")
+                return
             form = parse_qs(body.decode("utf-8", "replace"))
             path = self.path
             try:
@@ -179,6 +210,14 @@ def _make_handler(approval_queue, audit_log, killswitch):
                     approval_queue.reject(item_id, reason=reason)
                     audit_log.log_event("human", "REJECT",
                                         f"rejected #{item_id}: {reason}")
+                elif path == "/execute-approved":
+                    if executor is None:
+                        self.send_error(404, "no executor wired in")
+                        return
+                    done = executor()
+                    audit_log.log_event(
+                        "human", "EXECUTE_APPROVED",
+                        f"executed {len(done)} approved item(s)")
                 elif path == "/killswitch/engage":
                     killswitch.engage()
                     audit_log.log_event("human", "KILL_SWITCH_ENGAGE",
@@ -199,24 +238,40 @@ def _make_handler(approval_queue, audit_log, killswitch):
 
 
 def _default_wiring():
-    """Wire the default data dir (./data/run/) for the CLI entry point."""
+    """Wire the default data dir (./data/run/) for the CLI entry point.
+
+    Returns (queue, audit log, kill switch, executor): the executor
+    runs ``execute_approved`` over mock backends sharing the same
+    data dir, so panel approvals and CLI runs see the same state.
+    """
+    from .agent import execute_approved
     from .approve import ApprovalQueue
     from .audit import AuditLog
+    from .calendar import CalendarOps
     from .killswitch import KillSwitch
+    from .mail_mock import MockCalendar, MockGmail
 
     data_dir = DEFAULT_DATA_DIR
     data_dir.mkdir(parents=True, exist_ok=True)
-    return (
-        ApprovalQueue(data_dir / "approvals.db"),
-        AuditLog(data_dir / "audit.db"),
-        KillSwitch(data_dir / "killswitch.flag"),
-    )
+    queue = ApprovalQueue(data_dir / "approvals.db")
+    log = AuditLog(data_dir / "audit.db")
+    switch = KillSwitch(data_dir / "killswitch.flag")
+
+    def executor():
+        gmail = MockGmail(data_dir=data_dir)
+        calendar = CalendarOps(MockCalendar(data_dir=data_dir))
+        return execute_approved(approval=queue, audit=log,
+                                killswitch=switch, mail_backend=gmail,
+                                calendar=calendar, data_dir=data_dir)
+
+    return queue, log, switch, executor
 
 
 if __name__ == "__main__":
-    queue, log, switch = _default_wiring()
+    queue, log, switch, executor = _default_wiring()
     server = ThreadingHTTPServer(("127.0.0.1", DEFAULT_PORT),
-                                 _make_handler(queue, log, switch))
+                                 _make_handler(queue, log, switch,
+                                               executor=executor))
     print(f"Monitoring panel: http://localhost:{DEFAULT_PORT}/"
           f"  (data dir: {DEFAULT_DATA_DIR})")
     try:

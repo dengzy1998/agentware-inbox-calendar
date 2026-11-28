@@ -22,14 +22,39 @@ import pytest
 # Make `inbox_agent` importable from src/ without a conftest.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from inbox_agent.agent import (  # noqa: E402
+    execute_approved, make_approval, make_audit, make_killswitch, run_once,
+)
 from inbox_agent.approve import POLICY, ApprovalQueue, requires_approval  # noqa: E402
 from inbox_agent.audit import AuditLog  # noqa: E402
+from inbox_agent.calendar import CalendarOps  # noqa: E402
 from inbox_agent.killswitch import (  # noqa: E402
     KillSwitch,
     KillSwitchEngaged,
     check_or_raise,
 )
+from inbox_agent.mail_mock import MockCalendar, MockGmail  # noqa: E402
 from inbox_agent.panel import serve_panel  # noqa: E402
+
+
+def _real_setup(tmp_path):
+    """Full real pipeline (not a helper gate): run_once + execute_approved."""
+    data_dir = tmp_path / "run"
+    gmail = MockGmail(data_dir=data_dir)
+    calendar = CalendarOps(MockCalendar())
+    approval = make_approval(data_dir / "approvals.db")
+    audit = make_audit(data_dir / "audit.db")
+    killswitch = make_killswitch(data_dir / "killswitch.flag")
+    return gmail, calendar, approval, audit, killswitch, data_dir
+
+
+def _run_real(gmail, calendar, approval, audit, killswitch, data_dir,
+              mail_id, auto_approve=False):
+    mail = gmail.read(mail_id)
+    return run_once(mail, calendar=calendar, approval=approval, audit=audit,
+                    killswitch=killswitch, data_dir=data_dir,
+                    trace_dir=data_dir / "traces", auto_approve=auto_approve,
+                    mail_backend=gmail)
 
 
 # ---------------------------------------------------------------- helpers
@@ -48,50 +73,48 @@ def killswitch(tmp_path):
     return KillSwitch(tmp_path / "killswitch.flag")
 
 
-def execute_if_approved(queue, item_id, executed: list) -> bool:
-    """Simulated execution gate: only runs when the item is approved.
-
-    Mirrors the integration snippet in INTEGRATION.md — the agent must
-    never call the real (mock) send/calendar code unless status=='approved'.
-    """
-    item = queue.get(item_id)
-    if item is not None and item["status"] == "approved":
-        executed.append(item_id)
-        return True
-    return False
-
-
 # ------------------------------------------------------- (a)(b) approval gate
-def test_send_without_approval_never_executes(queue):
-    item_id = queue.submit("SEND", {"to": "alice@example.test",
-                                    "subject": "hello"})
-    assert queue.get(item_id)["status"] == "pending"
-    assert item_id in [i["id"] for i in queue.pending()]
-    executed = []
-    assert execute_if_approved(queue, item_id, executed) is False
-    assert executed == []
+# These tests exercise the REAL gate (run_once + execute_approved), not a
+# local helper: deleting the production gate must fail them (T3).
+def test_send_without_approval_never_executes(tmp_path):
+    gmail, calendar, approval, audit, killswitch, data_dir = _real_setup(tmp_path)
+    result = _run_real(gmail, calendar, approval, audit, killswitch,
+                       data_dir, "m002")
+    assert result["sent"] is False
+    assert len(approval.pending()) == 1
+    done = execute_approved(approval=approval, audit=audit,
+                            killswitch=killswitch, mail_backend=gmail,
+                            calendar=calendar, data_dir=data_dir)
+    assert done == []  # still pending: nothing executes
+    assert len(gmail.outbox) == 0
 
 
-def test_approve_then_execution_proceeds(queue):
-    item_id = queue.submit("SEND", {"to": "alice@example.test",
-                                    "subject": "hello"})
-    queue.approve(item_id)
-    assert queue.get(item_id)["status"] == "approved"
-    executed = []
-    assert execute_if_approved(queue, item_id, executed) is True
-    assert executed == [item_id]
+def test_approve_then_execution_proceeds(tmp_path):
+    gmail, calendar, approval, audit, killswitch, data_dir = _real_setup(tmp_path)
+    _run_real(gmail, calendar, approval, audit, killswitch, data_dir, "m002")
+    for item in approval.pending():
+        approval.approve(item["id"])
+    done = execute_approved(approval=approval, audit=audit,
+                            killswitch=killswitch, mail_backend=gmail,
+                            calendar=calendar, data_dir=data_dir)
+    assert len(done) == 1
+    assert len(gmail.outbox) == 1
+    assert approval.get(done[0]["id"])["status"] == "executed"
 
 
-def test_reject_blocks_execution(queue):
-    item_id = queue.submit("CALENDAR_CREATE",
-                           {"title": "Call", "start": "2026-12-01T10:00"})
-    queue.reject(item_id, reason="wrong time")
-    item = queue.get(item_id)
-    assert item["status"] == "rejected"
-    assert item["reason"] == "wrong time"
-    executed = []
-    assert execute_if_approved(queue, item_id, executed) is False
-    assert executed == []
+def test_reject_blocks_execution(tmp_path):
+    gmail, calendar, approval, audit, killswitch, data_dir = _real_setup(tmp_path)
+    _run_real(gmail, calendar, approval, audit, killswitch, data_dir, "m010")
+    assert len(approval.pending()) == 2
+    for item in approval.pending():
+        approval.reject(item["id"], reason="wrong time")
+    done = execute_approved(approval=approval, audit=audit,
+                            killswitch=killswitch, mail_backend=gmail,
+                            calendar=calendar, data_dir=data_dir)
+    assert done == []
+    assert len(gmail.outbox) == 0
+    from datetime import date
+    assert len(calendar.list_events(date(2026, 12, 1))) == 2
 
 
 def test_approve_reject_only_from_pending(queue):
@@ -105,16 +128,28 @@ def test_approve_reject_only_from_pending(queue):
         queue.approve(999999)
 
 
-def test_mark_executed_only_from_approved_and_prevents_rerun(queue):
-    item_id = queue.submit("SEND", {"to": "bob@example.test"})
+def test_mark_executed_only_from_approved_and_prevents_rerun(tmp_path):
+    gmail, calendar, approval, audit, killswitch, data_dir = _real_setup(tmp_path)
+    _run_real(gmail, calendar, approval, audit, killswitch, data_dir, "m002")
+    item_id = approval.pending()[0]["id"]
     with pytest.raises(ValueError):
-        queue.mark_executed(item_id)  # still pending: cannot execute
-    queue.approve(item_id)
-    queue.mark_executed(item_id)
-    assert queue.get(item_id)["status"] == "executed"
-    executed = []
-    assert execute_if_approved(queue, item_id, executed) is False
-    assert executed == []
+        approval.mark_executed(item_id)  # still pending: cannot execute
+    approval.approve(item_id)
+    approval.mark_executed(item_id)
+    assert approval.get(item_id)["status"] == "executed"
+    done = execute_approved(approval=approval, audit=audit,
+                            killswitch=killswitch, mail_backend=gmail,
+                            calendar=calendar, data_dir=data_dir)
+    assert done == []
+    assert len(gmail.outbox) == 0
+
+
+def test_submit_rejects_unknown_and_read_kinds(queue):
+    with pytest.raises(ValueError):
+        queue.submit("READ", {"query": "inbox"})
+    with pytest.raises(ValueError):
+        queue.submit("EXPLODE", {"to": "x@example.test"})
+    assert queue.pending() == []
 
 
 # ------------------------------------------------------------- (c) kill switch
@@ -142,6 +177,25 @@ def test_killswitch_flag_file_contents(tmp_path):
     ks.disengage()
     assert not flag.exists()
     ks.disengage()  # disengaging twice is fine
+
+
+def test_killswitch_unreadable_flag_fails_closed(tmp_path):
+    """M16: a flag file that exists but cannot be read counts as ENGAGED."""
+    import os
+    flag = tmp_path / "flag"
+    flag.write_text("ENGAGED\n")
+    ks = KillSwitch(flag)
+    assert ks.is_engaged() is True
+    # Simulate an I/O error (e.g. path shadowed by a directory).
+    os.chmod(flag, 0)
+    try:
+        # Root can still read a 000 file, so mock the read instead.
+        from unittest import mock
+        with mock.patch.object(Path, "read_text",
+                               side_effect=OSError("unreadable")):
+            assert ks.is_engaged() is True
+    finally:
+        os.chmod(flag, 0o644)
 
 
 # ------------------------------------------------------- (d) audit log
@@ -224,7 +278,74 @@ def _post(base, path):
         return e.code, e.read().decode("utf-8")
 
 
-def test_panel_endpoints(panel_server):
+def test_panel_malformed_content_length_returns_400(panel_server):
+    """L14: a non-numeric Content-Length gets a 400, not a dead handler."""
+    import socket
+    base, queue, audit, killswitch = panel_server
+    host_port = base.split("://", 1)[1]
+    host, port = host_port.rsplit(":", 1)
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        sock.sendall(
+            b"POST /approve/1 HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Length: abc\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n")
+        sock.settimeout(5)
+        data = b""
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+    assert data, "panel handler died without responding"
+    assert data.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 400")
+
+
+def test_panel_execute_approved_endpoint(tmp_path):
+    """H1: approving in the panel then POSTing /execute-approved
+    actually sends/books the item once."""
+    from inbox_agent.agent import execute_approved as _ea
+    from inbox_agent.calendar import CalendarOps as _COps
+    gmail, calendar, approval, audit, killswitch, data_dir = _real_setup(tmp_path)
+    _run_real(gmail, calendar, approval, audit, killswitch, data_dir, "m002")
+    assert len(approval.pending()) == 1
+
+    def executor():
+        return _ea(approval=approval, audit=audit, killswitch=killswitch,
+                   mail_backend=gmail, calendar=calendar, data_dir=data_dir)
+
+    server = serve_panel(approval, audit, killswitch, port=0,
+                         executor=executor)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        status, body = _get(base)
+        assert status == 200
+        assert "Execute approved" in body
+        item_id = approval.pending()[0]["id"]
+        status, _ = _post(base, f"/approve/{item_id}")
+        assert status == 200
+        assert approval.get(item_id)["status"] == "approved"
+        status, _ = _post(base, "/execute-approved")
+        assert status == 200
+        assert len(gmail.outbox) == 1
+        assert approval.get(item_id)["status"] == "executed"
+        # Second execute: nothing left to run.
+        status, _ = _post(base, "/execute-approved")
+        assert status == 200
+        assert len(gmail.outbox) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_panel_without_executor_has_no_execute_button(panel_server):
+    base, queue, audit, killswitch = panel_server
+    status, body = _get(base)
+    assert status == 200
+    assert "Execute approved" not in body
+    status, _ = _post(base, "/execute-approved")
+    assert status == 404
     base, queue, audit, killswitch = panel_server
     status, body = _get(base)
     assert status == 200

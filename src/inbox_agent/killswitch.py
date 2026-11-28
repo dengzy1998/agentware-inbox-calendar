@@ -29,13 +29,19 @@ class KillSwitch:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
 
     def is_engaged(self) -> bool:
-        """True iff the flag file exists and contains ``ENGAGED``."""
+        """True iff the flag file exists and contains ``ENGAGED``.
+
+        Fail closed: only a missing file means "not engaged". An
+        unreadable flag file (permissions, I/O error, path shadowed by
+        a directory) is treated as engaged — a safety control must
+        never silently disengage on a filesystem fault.
+        """
         try:
             return self.state_path.read_text(encoding="utf-8").strip() == _FLAG_CONTENT
         except FileNotFoundError:
             return False
         except OSError:
-            return False
+            return True
 
     def engage(self) -> None:
         """Engage the kill switch (write the flag file)."""

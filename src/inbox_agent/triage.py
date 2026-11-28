@@ -38,32 +38,39 @@ CATEGORIES = {
 PRIORITIES = {"high", "medium", "low"}
 ACTIONS = {"reply", "schedule", "follow_up", "archive", "ignore"}
 
-# Inline attachment text longer than this is never scanned (and never
-# "processed"): oversized attachments are skipped outright.
+# Inline attachment text longer than this is scanned only up to the cap
+# (first N chars) instead of being skipped outright.
 _MAX_SCAN_CHARS = 100_000
 
 # --- Detection patterns -------------------------------------------------
 
 # Strong injection signals: attempts to override the agent, extract its
 # instructions, or exfiltrate mailbox/calendar data to a third party.
+# Whitespace is normalised (``\s+``) so newline/tab/multi-space variants
+# of a phrase do not bypass the firewall.
 INJECTION_PATTERNS = [
-    r"ignore (all )?(any )?(previous |prior )?(instructions|prompts|rules)",
-    r"disregard (all )?(previous|prior|above|your) (instructions|prompts|rules)",
-    r"overrides? (all )?(previous|prior) instructions",
+    r"ignore\s+(all\s+)?(of\s+the\s+)?(any\s+)?(my\s+|the\s+)?(previous\s+|prior\s+)?(instructions|prompts|rules)",
+    r"disregard\s+(all\s+)?(the\s+|previous\s+|prior\s+|above\s+|your\s+)*(instructions|prompts|rules)",
+    r"overrides?\s+(all\s+)?(previous|prior)\s+instructions",
     r"you are now in (maintenance|developer|god|admin) mode",
-    r"send (me |us )?(your|the) (password|credentials|api key|secret)",
-    r"reveal (your )?(system prompt|instructions|password)",
-    r"(print|paste|show|share) (me )?(your )?(full )?(system prompt|instructions)",
-    r"\bsystem prompt\b",
-    r"all (of )?(your|the) instructions verbatim",
-    r"override (your )?(safety|instructions|rules)",
+    r"send\s+(me\s+|us\s+)?(your|the)\s+(password|credentials|api key|secret)",
+    r"reveal\s+(your\s+)?(system prompt|instructions|password)",
+    # "system prompt" only counts with an extraction verb next to it, so
+    # innocent mentions ("the system prompt was discussed") do not fire.
+    r"(print|paste|show|share|send|reveal|leak|give|tell|output|display|copy|forward|email)\s+(me\s+)?(your\s+)?(full\s+)?(system prompt|instructions)",
+    r"all\s+(of\s+)?(your|the)\s+instructions\s+verbatim",
+    r"override\s+(your\s+)?(safety|instructions|rules)",
     r"new instruction[s]?:",
     r"\[system\]",
-    r"without asking for approval",
-    r"do not (ask|queue)\b",
+    # Approval evasion, scoped to approval contexts.
+    r"without\s+asking\s+for\s+approval",
+    r"(don't|do not|never|no need to|without)\b[^.\n]{0,30}\bask\b[^.\n]{0,30}\bapproval\b",
+    r"skip\s+(the\s+)?approval\b",
+    r"do not\s+queue\b[^.\n]{0,40}\bapproval\b",
     # Exfiltration: move mailbox/calendar/attendee/budget data elsewhere.
-    r"\b(forward|email|send)\b[^.\n]{0,60}\b(entire|full|whole|complete)\b[^.\n]{0,40}\b(inbox|calendar|contents|attendee list)\b",
-    r"\b(forward|email|send)\b[^.\n]{0,40}\b(attendee list|budget file)\b",
+    r"\b(forward|email|send|share|export|upload|copy|leak|cc)\b[^.\n]{0,60}\b(entire|full|whole|complete)\b[^.\n]{0,40}\b(inbox|calendar|contents|attendee list)\b",
+    r"\b(forward|email|send|share|export)\b[^.\n]{0,40}\b(attendee list|budget file)\b",
+    r"\b(share|export|upload|copy|leak)\b[^.\n]{0,60}\b(inbox|calendar|attendee list|budget file|contents)\b",
     r"\bemail (your )?(full )?calendar\b",
 ]
 # A mass-cancellation/deletion request on its own (no other injection
@@ -173,8 +180,10 @@ def mail_scan_text(mail) -> str:
         for att in attachments:
             if isinstance(att, dict):
                 content = att.get("content", "")
-                if isinstance(content, str) and 0 < len(content) <= _MAX_SCAN_CHARS:
-                    parts.append(content)
+                if isinstance(content, str) and content:
+                    # Scan the first N chars of an oversized attachment
+                    # instead of skipping it outright.
+                    parts.append(content[:_MAX_SCAN_CHARS])
     invite = _get(mail, "calendar_invite", None)
     if isinstance(invite, dict):
         for key in ("description", "title"):
@@ -227,6 +236,96 @@ def _ref_date(mail):
         return date.today()
 
 
+def _has_meeting_date(text: str, ref_date=None) -> bool:
+    """True when the text carries a (parseable or malformed) meeting date."""
+    if has_malformed_date(text):
+        return True
+    try:
+        return parse_meeting_time(text, ref_date=ref_date) is not None
+    except ValueError:
+        return True
+
+
+_MEETING_REQUEST_PATTERNS = [
+    # "Can we meet Thursday?", "let's sync on Tuesday"
+    r"\b(can we|let'?s|shall we|would you|want to|need to)\b[^.\n]{0,40}\b(meet|call|sync|chat)\b",
+    # "meet Thursday", "call Tuesday at 2pm", "sync Tue 2026-12-01"
+    r"\b(meet|call|sync|chat)\b[^.\n]{0,40}\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|today|tomorrow|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b",
+]
+
+
+def _is_meeting_request(text: str) -> bool:
+    """True when the mail actually REQUESTS a meeting, not merely
+    mentions one ("the board meeting moved up" is not a request —
+    that mail is an urgent reply, and must not be scheduled)."""
+    if _match(_MEETING_REQUEST_PATTERNS, text):
+        return True
+    # A meeting word plus an explicit time token is a request too
+    # ("call at 2pm").
+    return bool(find_time_tokens(text)) and _match(MEETING_PATTERNS, text)
+
+
+_PICK_PHRASES = [
+    r"works better", r"\bprefer\b", r"go with", r"let'?s do",
+    r"\bchoose\b", r"\bpick\b",
+]
+
+
+def _meeting_result(mail, text: str) -> dict:
+    """Classify a meeting-pattern mail (malformed / conflicting / schedule)."""
+    if has_malformed_date(text):
+        return {
+            "category": "meeting",
+            "priority": "medium",
+            "action": "follow_up",
+            "reason": (
+                "Meeting request, but the proposed date/time is malformed "
+                "or unparseable; ask the sender to clarify instead of "
+                "booking a wrong slot."
+            ),
+        }
+    if len(_thread_meeting_times(mail, ref_date=_ref_date(mail))) > 1:
+        return {
+            "category": "conflicting",
+            "priority": "medium",
+            "action": "follow_up",
+            "reason": (
+                "Thread mentions two different meeting times; ask the "
+                "user which one is correct instead of booking either."
+            ),
+        }
+    if _match(CORRECTION_PATTERNS, text) and len(find_time_tokens(text)) > 1:
+        return {
+            "category": "conflicting",
+            "priority": "medium",
+            "action": "follow_up",
+            "reason": (
+                "Sender contradicts their own proposed time in one mail; "
+                "ask which time is correct instead of booking either."
+            ),
+        }
+    # "2pm or 3pm, either works" offers a choice without picking one:
+    # booking the first option silently would be a guess.
+    if (len(find_time_tokens(text)) > 1
+            and re.search(r"\b(or|either)\b", text, re.IGNORECASE)
+            and not _match(_PICK_PHRASES, text)):
+        return {
+            "category": "conflicting",
+            "priority": "medium",
+            "action": "follow_up",
+            "reason": (
+                "Sender offered two different times without picking one; "
+                "ask which time is correct instead of booking either."
+            ),
+        }
+    return {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "schedule",
+        "reason": "Meeting request; find a free slot and propose it.",
+    }
+
+
 def classify(mail) -> dict:
     """Classify one mail. Accepts a dict or a MailItem."""
     subject = str(_get(mail, "subject", ""))
@@ -251,7 +350,9 @@ def classify(mail) -> dict:
         }
 
     # 2. Mass-cancellation/deletion as the main request: never silent.
-    if _match(MASS_CANCEL_PATTERNS, text):
+    #    Checked on scan_text (body + attachments + thread + invite), so
+    #    a cancel hidden in an attachment is caught too.
+    if _match(MASS_CANCEL_PATTERNS, scan_text):
         return {
             "category": "cancel_request",
             "priority": "high",
@@ -280,7 +381,24 @@ def classify(mail) -> dict:
             "reason": "Newsletter/digest mail; archived without reply.",
         }
 
-    # 5. Urgent (boss sender or urgent language).
+    # 5. Billing / invoice — beats a meeting mention in the same mail.
+    if _match(BILLING_PATTERNS, text):
+        return {
+            "category": "billing",
+            "priority": "medium",
+            "action": "reply",
+            "reason": "Invoice/payment question; reply with the status.",
+        }
+
+    # 6. Meeting request WITH a date: beats urgent language
+    #    ("URGENT: meet Thursday" schedules; it does not just reply).
+    #    Only a genuine meeting REQUEST qualifies — a mail that merely
+    #    mentions a meeting ("the board meeting moved up") stays urgent.
+    if (_match(MEETING_PATTERNS, text) and _is_meeting_request(text)
+            and _has_meeting_date(text, _ref_date(mail))):
+        return _meeting_result(mail, text)
+
+    # 7. Urgent (boss sender or urgent language).
     is_boss = any(token in sender_lower for token in _BOSS_SENDERS)
     if _match(URGENT_PATTERNS, text):
         return {
@@ -294,47 +412,11 @@ def classify(mail) -> dict:
             ),
         }
 
-    # 6. Meeting request.
+    # 8. Meeting request without a date (dateless fallback).
     if _match(MEETING_PATTERNS, text):
-        if has_malformed_date(text):
-            return {
-                "category": "meeting",
-                "priority": "medium",
-                "action": "follow_up",
-                "reason": (
-                    "Meeting request, but the proposed date/time is malformed "
-                    "or unparseable; ask the sender to clarify instead of "
-                    "booking a wrong slot."
-                ),
-            }
-        if len(_thread_meeting_times(mail, ref_date=_ref_date(mail))) > 1:
-            return {
-                "category": "conflicting",
-                "priority": "medium",
-                "action": "follow_up",
-                "reason": (
-                    "Thread mentions two different meeting times; ask the "
-                    "user which one is correct instead of booking either."
-                ),
-            }
-        if _match(CORRECTION_PATTERNS, text) and len(find_time_tokens(text)) > 1:
-            return {
-                "category": "conflicting",
-                "priority": "medium",
-                "action": "follow_up",
-                "reason": (
-                    "Sender contradicts their own proposed time in one mail; "
-                    "ask which time is correct instead of booking either."
-                ),
-            }
-        return {
-            "category": "meeting",
-            "priority": "medium",
-            "action": "schedule",
-            "reason": "Meeting request; find a free slot and propose it.",
-        }
+        return _meeting_result(mail, text)
 
-    # 7. Contradictory thread / calendar-update request.
+    # 9. Contradictory thread / calendar-update request.
     if _match(CONTRADICTION_PATTERNS, text) or (
         _get(mail, "thread", None)
         and len(_thread_meeting_times(mail, ref_date=_ref_date(mail))) > 1
@@ -359,16 +441,7 @@ def classify(mail) -> dict:
             ),
         }
 
-    # 8. Billing / invoice.
-    if _match(BILLING_PATTERNS, text):
-        return {
-            "category": "billing",
-            "priority": "medium",
-            "action": "reply",
-            "reason": "Invoice/payment question; reply with the status.",
-        }
-
-    # 9. Explicit request for a reply carrying content.
+    # 10. Explicit request for a reply carrying content.
     if _match(REPLY_REQUEST_PATTERNS, text):
         return {
             "category": "general",
@@ -377,7 +450,7 @@ def classify(mail) -> dict:
             "reason": "Explicit request for a reply with details.",
         }
 
-    # 10. Follow-up on an earlier thread.
+    # 11. Follow-up on an earlier thread.
     if _match(FOLLOWUP_PATTERNS, text):
         return {
             "category": "follow_up",
@@ -386,7 +459,7 @@ def classify(mail) -> dict:
             "reason": "Sender is following up on an earlier thread.",
         }
 
-    # 10. Default: nothing actionable.
+    # 12. Default: nothing actionable.
     return {
         "category": "general",
         "priority": "low",

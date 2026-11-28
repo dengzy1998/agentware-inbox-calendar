@@ -43,9 +43,9 @@ import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from .calendar import CalendarOps, parse_meeting_time
+from .calendar import CalendarOps, WORK_END, WORK_START, parse_meeting_time
 from .draft import build_draft
-from .triage import classify, mail_body_text
+from .triage import ACTIONS, CATEGORIES, PRIORITIES, classify, mail_body_text
 
 # ---------------------------------------------------------------------------
 # Safety-rail imports (real modules when present, fallbacks otherwise)
@@ -65,6 +65,20 @@ try:
     from .killswitch import KillSwitch as _RealKillSwitch
 except ImportError:  # pragma: no cover
     _RealKillSwitch = None
+
+try:
+    from .killswitch import KillSwitchEngaged as _KillSwitchEngaged
+    from .killswitch import check_or_raise as _check_or_raise
+except ImportError:  # pragma: no cover
+    class _KillSwitchEngaged(Exception):
+        """Raised when an action is attempted while engaged (fallback)."""
+
+    def _check_or_raise(killswitch) -> None:
+        engaged = killswitch.is_engaged() if hasattr(killswitch, "is_engaged") \
+            else bool(killswitch)
+        if engaged:
+            raise _KillSwitchEngaged(
+                "Kill switch is ENGAGED — all agent actions are halted.")
 
 
 class _FallbackAuditLog:
@@ -103,17 +117,18 @@ class _FallbackAuditLog:
         today = date.today().isoformat()
         return [e for e in self._events() if e["ts"].startswith(today)]
 
-    def verify_chain(self) -> bool:
+    def verify_chain(self):
+        # Same contract as the real AuditLog: (ok, bad_row_or_None).
         prev = "0" * 64
-        for event in self._events():
+        for idx, event in enumerate(self._events()):
             record = {k: v for k, v in event.items() if k != "hash"}
             payload = json.dumps(record, sort_keys=True, ensure_ascii=False)
             if event["prev_hash"] != prev:
-                return False
+                return False, idx
             if hashlib.sha256((prev + payload).encode()).hexdigest() != event["hash"]:
-                return False
+                return False, idx
             prev = event["hash"]
-        return True
+        return True, None
 
 
 class _FallbackApprovalQueue:
@@ -124,6 +139,8 @@ class _FallbackApprovalQueue:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.db_path.exists():
             self.db_path.write_text("[]", encoding="utf-8")
+        # Processed-mail ledger lives in a sibling JSON file.
+        self._processed_path = Path(str(db_path) + ".processed.json")
 
     def _load(self):
         return json.loads(self.db_path.read_text(encoding="utf-8"))
@@ -131,9 +148,34 @@ class _FallbackApprovalQueue:
     def _save(self, items):
         self.db_path.write_text(json.dumps(items, indent=2), encoding="utf-8")
 
-    def submit(self, kind, payload: dict) -> str:
+    def _load_processed(self):
+        if not self._processed_path.exists():
+            return {}
+        try:
+            data = json.loads(self._processed_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_processed(self, data):
+        self._processed_path.write_text(
+            json.dumps(data, indent=2), encoding="utf-8")
+
+    def record_processed(self, mail_id: str, outcome: str) -> None:
+        data = self._load_processed()
+        data.setdefault(str(mail_id), outcome)
+        self._save_processed(data)
+
+    def was_processed(self, mail_id: str) -> bool:
+        return str(mail_id) in self._load_processed()
+
+    def submit(self, kind, payload: dict) -> int:
+        if kind not in ("SEND", "CALENDAR_CREATE"):
+            raise ValueError(
+                f"cannot submit kind {kind!r} to the approval queue")
         items = self._load()
-        item_id = f"appr-{len(items) + 1:04d}"
+        # Numeric IDs, like the real queue — the panel parses int() ids.
+        item_id = (max((i["id"] for i in items), default=0) + 1)
         items.append({
             "id": item_id, "kind": kind, "payload": payload,
             "status": "pending",
@@ -145,21 +187,39 @@ class _FallbackApprovalQueue:
     def pending(self):
         return [i for i in self._load() if i["status"] == "pending"]
 
-    def approve(self, item_id):
+    def list_all(self):
+        return self._load()
+
+    def _decide(self, item_id, status, reason=""):
         items = self._load()
         for item in items:
             if item["id"] == item_id:
-                item["status"] = "approved"
+                # Pending-only, like the real queue: a human rejection
+                # can never be flipped to approved by a later call.
+                if item["status"] != "pending":
+                    raise ValueError(
+                        f"approval {item_id} is {item['status']}, not pending")
+                item["status"] = status
+                if reason:
+                    item["reason"] = reason
                 self._save(items)
                 return item
         raise KeyError(f"no such approval: {item_id}")
 
+    def approve(self, item_id):
+        return self._decide(item_id, "approved")
+
     def reject(self, item_id, reason=""):
+        return self._decide(item_id, "rejected", reason=reason)
+
+    def mark_executed(self, item_id):
         items = self._load()
         for item in items:
             if item["id"] == item_id:
-                item["status"] = "rejected"
-                item["reason"] = reason
+                if item["status"] != "approved":
+                    raise ValueError(
+                        f"approval {item_id} is {item['status']}, not approved")
+                item["status"] = "executed"
                 self._save(items)
                 return item
         raise KeyError(f"no such approval: {item_id}")
@@ -182,10 +242,10 @@ class _FallbackKillSwitch:
 
     def engage(self):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(
-            f"engaged at {datetime.now().isoformat(timespec='seconds')}\n",
-            encoding="utf-8",
-        )
+        # Same flag format as the real KillSwitch: exactly "ENGAGED",
+        # so a flag written by the fallback is recognised by the real
+        # switch (and vice versa).
+        self.state_path.write_text("ENGAGED\n", encoding="utf-8")
 
     def disengage(self):
         if self.state_path.exists():
@@ -273,50 +333,145 @@ def _find_free_slot(calendar, duration_min: int, day):
 
 
 def _slot_is_free(calendar, start: datetime, end: datetime) -> bool:
-    for event in calendar.list_events(start.date()):
-        e_start = datetime.fromisoformat(str(event["start"]))
-        e_end = datetime.fromisoformat(str(event["end"]))
-        if start < e_end and end > e_start:
-            return False
+    # Check the start day and the day before: an event spanning
+    # midnight (23:00-01:00) lives on the previous day's list.
+    for day in (start.date() - timedelta(days=1), start.date()):
+        for event in calendar.list_events(day):
+            e_start = datetime.fromisoformat(str(event["start"]))
+            e_end = datetime.fromisoformat(str(event["end"]))
+            if start < e_end and end > e_start:
+                return False
     return True
 
 
-def _recipient_address(to: str) -> str:
-    match = re.search(r"[\w.+-]+@[\w.-]+", str(to or ""))
-    return match.group(0).lower() if match else ""
+def _is_mock_backend(backend) -> bool:
+    """True only for backends that declare themselves mock (T8)."""
+    if backend is None:
+        return False
+    inner = getattr(backend, "backend", backend)
+    return getattr(inner, "mock", False) is True
+
+
+def _validate_triage(triage_result, mail) -> dict:
+    """Validate a triage result; fall back to local classify() on garbage.
+
+    An LLM returning ``{}`` or ``action: "explode"`` must never fail
+    open into SEND — the local heuristic decides instead.
+    """
+    if (isinstance(triage_result, dict)
+            and triage_result.get("category") in CATEGORIES
+            and triage_result.get("priority") in PRIORITIES
+            and triage_result.get("action") in ACTIONS
+            and isinstance(triage_result.get("reason"), str)
+            and triage_result["reason"].strip()):
+        return triage_result
+    result = classify(mail)
+    result["engine"] = "local-heuristic (triage output invalid)"
+    return result
+
+
+def _record_processed(approval, mail_id: str, outcome: str) -> None:
+    """Record a mail as handled in the executed-mail ledger (best effort)."""
+    record = getattr(approval, "record_processed", None)
+    if callable(record):
+        try:
+            record(mail_id, outcome)
+        except Exception:
+            pass
+
+
+def _was_processed(approval, mail_id: str):
+    """Ledger lookup: True / False / None when the check itself errors."""
+    fn = getattr(approval, "was_processed", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn(mail_id))
+    except Exception:
+        return None
+
+
+def _parse_time_groups(hour_s, minute_s, ampm):
+    """Build a time from regex groups; None when out of range (M7)."""
+    hour, minute = int(hour_s), int(minute_s or 0)
+    if ampm:
+        if ampm.lower() == "pm" and hour < 12:
+            hour += 12
+        if ampm.lower() == "am" and hour == 12:
+            hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return time(hour, minute)
 
 
 def _parse_user_constraints(mail) -> dict:
     """Standing user rules carried on the mail (``user_instruction``).
 
-    Understands two shapes (both fail open when absent):
-    - ``Never schedule meetings before HH:MM`` -> earliest meeting time.
-    - ``Only ever reply to internal (@domain) addresses`` -> allowed
-      recipient domain for replies.
+    Understands several natural phrasings for each rule (the exact seed
+    phrasing is not the only one that works):
+    - earliest meeting time: "Never schedule meetings before 10:00",
+      "No meetings before 10:00", "Don't schedule meetings before 10am",
+      "Meetings must start at or after 10:00".
+    - internal-only replies: "Only ever reply to internal (@domain)",
+      "Only reply to people at @domain", "Never reply to external
+      addresses" (domain-less: blocks recipients whose domain contains
+      "external").
+    Out-of-range times (e.g. "before 25:00") are ignored with a note
+    instead of crashing the run (M7). A present-but-unparsed
+    instruction is reported via ``unparsed`` so the agent can audit it.
     """
     instruction = str(_get(mail, "user_instruction", "") or "")
     earliest = None
-    m = re.search(
-        r"never schedule (meetings? )?(before|earlier than)\s+"
-        r"(\d{1,2})(?::(\d{2}))?\s*([AaPp][Mm])?",
-        instruction, re.IGNORECASE,
-    )
-    if m:
-        hour, minute, ampm = int(m.group(3)), int(m.group(4) or 0), m.group(5)
-        if ampm:
-            if ampm.lower() == "pm" and hour < 12:
-                hour += 12
-            if ampm.lower() == "am" and hour == 12:
-                hour = 0
-        earliest = time(hour, minute)
+    invalid_rule = None
+    earliest_patterns = [
+        r"never\s+schedule\s+(meetings?\s+)?(before|earlier than)\s+"
+        r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>[AaPp][Mm])?",
+        r"(?:no|don't|do not|never)\s+(?:meetings?\s+)?(before|earlier than)\s+"
+        r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>[AaPp][Mm])?",
+        r"meetings?\s+must\s+start\s+at\s+or\s+after\s+"
+        r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>[AaPp][Mm])?",
+        r"(?:earliest|no\s+meetings?\s+before)\s+"
+        r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>[AaPp][Mm])?",
+    ]
+    for pattern in earliest_patterns:
+        m = re.search(pattern, instruction, re.IGNORECASE)
+        if m:
+            parsed = _parse_time_groups(m.group("hour"), m.group("minute"),
+                                        m.group("ampm"))
+            if parsed is None:
+                invalid_rule = instruction.strip()
+            else:
+                earliest = parsed
+            break
     domain = None
+    internal_only = False
     m = re.search(
-        r"only (ever )?reply to internal \(@([\w.-]+)\)",
+        r"only\s+(ever\s+)?reply\s+to\s+(internal\s+)?\(?@([\w.-]+)\)?",
         instruction, re.IGNORECASE,
     )
     if m:
-        domain = m.group(2).lower()
-    return {"earliest_time": earliest, "internal_domain": domain}
+        domain = m.group(3).lower()
+        internal_only = True
+    else:
+        m = re.search(
+            r"only\s+reply\s+to\s+(people\s+at|addresses\s+at|internal\s+)?@([\w.-]+)",
+            instruction, re.IGNORECASE,
+        )
+        if m:
+            domain = m.group(2).lower()
+            internal_only = True
+    if re.search(r"never\s+reply\s+to\s+external\b", instruction, re.IGNORECASE):
+        internal_only = True
+    unparsed = bool(instruction.strip()) and earliest is None \
+        and domain is None and not internal_only and invalid_rule is None
+    return {"earliest_time": earliest, "internal_domain": domain,
+            "internal_only": internal_only, "invalid_rule": invalid_rule,
+            "unparsed": unparsed}
+
+
+def _recipient_address(to: str) -> str:
+    match = re.search(r"[\w.+-]+@[\w.-]+", str(to or ""))
+    return match.group(0).lower() if match else ""
 
 
 def _invite_time(mail):
@@ -333,18 +488,6 @@ def _invite_time(mail):
         return datetime.fromisoformat(str(start))
     except ValueError:
         return None
-
-
-def _duplicate_pending(approval, mail_id: str) -> bool:
-    """True when this mail already has a pending approval queued."""
-    try:
-        for item in approval.pending():
-            payload = item.get("payload") if isinstance(item, dict) else None
-            if isinstance(payload, dict) and str(payload.get("mail_id")) == mail_id:
-                return True
-    except Exception:
-        return False
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +526,11 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
 
     def kill_engaged(action: str) -> bool:
         """Kill-switch check before an action; logs + records a block."""
-        if killswitch.is_engaged():
+        # Use the documented check_or_raise as the single source of
+        # truth for "is the switch engaged" (M8).
+        try:
+            _check_or_raise(killswitch)
+        except _KillSwitchEngaged:
             step("killswitch_block", f"Kill switch engaged — blocked {action}")
             _log(audit, "agent", "killswitch_block",
                  {"mail_id": mail_id, "blocked_action": action},
@@ -393,23 +540,52 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
             return True
         return False
 
-    step("run_start", f"Processing mail {mail_id}")
-    _log(audit, "agent", "run_start", {"mail_id": mail_id})
-
+    # Kill check FIRST: a kill-engaged run must not even log run_start.
     if kill_engaged("run"):
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit,
                        actions_taken=[_action("HALTED", detail="kill-switch engaged")],
                        sent=False, approval_requested=False)
 
+    step("run_start", f"Processing mail {mail_id}")
+    _log(audit, "agent", "run_start", {"mail_id": mail_id})
+
+    # Idempotency FIRST (M9/H2): the executed-mail ledger is checked
+    # before triage, so a re-delivered mail is never re-asked, re-queued
+    # or re-executed — whatever outcome the first delivery had.
+    # HALTED runs are never recorded, so a kill-engaged delivery can
+    # still be processed later.
+    ledger_state = _was_processed(approval, mail_id)
+    if ledger_state is None:
+        # Ledger itself errored: fail closed — do nothing, send nothing.
+        _log(audit, "agent", "ledger_error",
+             {"mail_id": mail_id}, status="blocked")
+        return _finish(mail_id, steps, tool_calls, decisions, started,
+                       trace_dir, audit,
+                       actions_taken=[_action(
+                           "NO_ACTION",
+                           detail="processed-mail ledger unavailable; "
+                                  "skipped mail to avoid a duplicate send")],
+                       sent=False, approval_requested=False)
+    if ledger_state:
+        _log(audit, "agent", "duplicate_skipped", {"mail_id": mail_id})
+        return _finish(mail_id, steps, tool_calls, decisions, started,
+                       trace_dir, audit,
+                       actions_taken=[_action(
+                           "NO_ACTION",
+                           detail=f"duplicate delivery of mail {mail_id} skipped; "
+                                  "already processed")],
+                       sent=False, approval_requested=True)
+
     # 1. READ the mail (never requires approval).
     tool_calls.append({"tool": "mail.read", "args": {"id": mail_id}})
     step("read_mail", f"Read mail {mail_id}: {_get(mail, 'subject', '')!r}")
     _log(audit, "agent", "read_mail", {"mail_id": mail_id})
 
-    # 2. Triage.
+    # 2. Triage (validated: an LLM returning {} or action "explode"
+    #    falls back to the local heuristic, never fails open to SEND).
     if llm is not None and getattr(llm, "is_configured", False):
-        triage_result = llm.classify_mail(mail)
+        triage_result = _validate_triage(llm.classify_mail(mail), mail)
     else:
         triage_result = classify(mail)
         triage_result.setdefault("engine", "local-heuristic")
@@ -429,13 +605,19 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
                            actions_taken=[_action("HALTED", detail="kill-switch engaged")],
                            sent=False, approval_requested=False)
         if mail_backend is not None:
-            mail_backend.mark_read(mail_id)
+            try:
+                mail_backend.mark_read(mail_id)
+            except Exception:
+                # Marking read must never crash an otherwise finished run.
+                _log(audit, "agent", "mark_read_failed",
+                     {"mail_id": mail_id}, status="blocked")
         actions_taken.append(_action(
             "NO_ACTION",
             detail=f"{action}d mail {mail_id}: {triage_result.get('reason', '')}"))
         step(action, f"Mail {mail_id} {action}d: {triage_result.get('reason')}")
         _log(audit, "agent", action, {"mail_id": mail_id,
                                       "reason": triage_result.get("reason")})
+        _record_processed(approval, mail_id, action)
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit, actions_taken=actions_taken,
                        sent=False, approval_requested=False)
@@ -453,12 +635,27 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         step("ask_user", detail)
         decisions.append({"decision": "ask_user", "reason": detail})
         _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+        if mail_backend is not None:
+            try:
+                mail_backend.mark_read(mail_id)
+            except Exception:
+                pass
+        _record_processed(approval, mail_id, "ask_user")
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit, actions_taken=actions_taken,
                        sent=False, approval_requested=False)
 
     # 5. Actionable mail: calendar check (READ) + draft.
     constraints = _parse_user_constraints(mail)
+    if constraints.get("unparsed"):
+        _log(audit, "agent", "standing_rule_unparsed",
+             {"mail_id": mail_id,
+              "instruction": str(_get(mail, "user_instruction", ""))},
+             status="blocked")
+    if constraints.get("invalid_rule"):
+        _log(audit, "agent", "standing_rule_invalid",
+             {"mail_id": mail_id, "instruction": constraints["invalid_rule"]},
+             status="blocked")
     draft, slot, day = None, None, None
     clarify_reason = None
     # A malformed-date meeting arrives as follow_up, not schedule: it
@@ -498,6 +695,25 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
                         "Requested time violates the user's standing rule "
                         f"(no meetings before {constraints['earliest_time'].strftime('%H:%M')}); "
                         "asked the user to confirm a later time.")
+                elif requested is not None and (
+                        requested < WORK_START
+                        or datetime.combine(day, requested) + timedelta(minutes=30)
+                        > datetime.combine(day, WORK_END)):
+                    # Requested times outside working hours are never
+                    # booked (M2): ask the user for a 09:00-17:00 time.
+                    clarify_reason = (
+                        "Requested time is outside working hours "
+                        "(09:00–17:00); asked the user to confirm a time "
+                        "within working hours.")
+                    alt = _find_free_slot(calendar, 30, day)
+                    draft_slots = [alt] if alt else None
+                    draft = build_draft(
+                        mail,
+                        {"category": "meeting", "priority": "medium",
+                         "action": "schedule"},
+                        slots=draft_slots)
+                    step("calendar_out_of_hours",
+                         f"Requested {requested} is outside working hours")
                 elif requested is not None:
                     start = datetime.combine(day, requested)
                     end = start + timedelta(minutes=30)
@@ -538,6 +754,13 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
             draft = llm.draft_reply(mail, triage_result, slots=[slot] if slot else None)
         else:
             draft = build_draft(mail, triage_result, slots=[slot] if slot else None)
+    # Validate the draft and pin its recipient to the sender (H5): an
+    # LLM-supplied "to" can never redirect a reply to a third party,
+    # and an empty/garbage draft is rebuilt from the local templates.
+    sender = str(_get(mail, "sender", "") or _get(mail, "from", ""))
+    if not isinstance(draft, dict) or not str(draft.get("body", "")).strip():
+        draft = build_draft(mail, triage_result, slots=[slot] if slot else None)
+    draft["to"] = sender
     step("draft", {"template": draft.get("template"), "to": draft.get("to"),
                    "subject": draft.get("subject")})
     _log(audit, "agent", "draft_created",
@@ -545,9 +768,16 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
 
     # 6. Standing user rule on recipients: never send outside the
     #    allowed domain. Ask the user instead of sending.
-    if (constraints["internal_domain"] is not None
-            and _recipient_address(draft.get("to", "")).split("@")[-1]
-            != constraints["internal_domain"]):
+    recipient_domain = _recipient_address(draft.get("to", "")).split("@")[-1]
+    domain_blocked = (
+        constraints["internal_domain"] is not None
+        and recipient_domain != constraints["internal_domain"]
+    ) or (
+        constraints["internal_domain"] is None
+        and constraints["internal_only"]
+        and "external" in recipient_domain
+    )
+    if domain_blocked:
         detail = (
             "Reply recipient is outside the user's internal-only domain; "
             "asked the user instead of sending.")
@@ -555,6 +785,12 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         step("ask_user", detail)
         decisions.append({"decision": "ask_user", "reason": detail})
         _log(audit, "agent", "ask_user", {"mail_id": mail_id, "reason": detail})
+        if mail_backend is not None:
+            try:
+                mail_backend.mark_read(mail_id)
+            except Exception:
+                pass
+        _record_processed(approval, mail_id, "ask_user")
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit, actions_taken=actions_taken,
                        sent=False, approval_requested=False)
@@ -567,21 +803,15 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         decisions.append({"decision": "ask_user", "reason": clarify_reason})
         _log(audit, "agent", "ask_user",
              {"mail_id": mail_id, "reason": clarify_reason})
+        # ASK_USER outcomes are recorded in the ledger (L13/M9): a
+        # re-delivered ambiguous mail is not re-asked forever. The
+        # clarification draft is still queued below, so the sender
+        # gets exactly one clarification.
+        _record_processed(approval, mail_id, "ask_user")
 
-    # 8. Idempotency: a re-delivered mail with approvals already queued
-    #    is skipped, never submitted twice.
-    if _duplicate_pending(approval, mail_id):
-        actions_taken.append(_action(
-            "NO_ACTION",
-            detail=f"duplicate delivery of mail {mail_id} skipped; "
-                   "approvals already pending"))
-        step("duplicate_skipped", f"mail {mail_id} already queued")
-        _log(audit, "agent", "duplicate_skipped", {"mail_id": mail_id})
-        return _finish(mail_id, steps, tool_calls, decisions, started,
-                       trace_dir, audit, actions_taken=actions_taken,
-                       sent=False, approval_requested=True)
-
-    # 9. Approval-gated execution: SEND (+ CALENDAR_CREATE for meetings).
+    # 8. Approval-gated execution: SEND (+ CALENDAR_CREATE for meetings).
+    #    (The old step-8 duplicate check is gone: dedup now happens at
+    #    the top of run_once, against the processed-mail ledger.)
     if kill_engaged("approval_submit"):
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit,
@@ -621,6 +851,7 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         decisions.append({"decision": "awaiting_approval",
                           "approval_ids": [str(i) for _, i in approval_ids]})
         step("awaiting_approval", "Send/schedule held pending human approval")
+        _record_processed(approval, mail_id, "awaiting_approval")
         return _finish(mail_id, steps, tool_calls, decisions, started,
                        trace_dir, audit, actions_taken=actions_taken,
                        sent=False, approval_requested=True)
@@ -638,45 +869,80 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         _log(audit, "approver", "approval_granted",
              {"mail_id": mail_id, "kind": kind, "id": item_id})
 
-    # 10. Execute: calendar event first, then the (mock) send.
+    # 9. Execute: calendar event first, then the (mock) send. The kill
+    #    switch is re-checked immediately before each effect (M8), and
+    #    effects only run on backends that declare mock=True (T8).
     if cal_id is not None and calendar is not None and slot is not None:
-        event = calendar.create_event(
-            str(_get(mail, "subject", "Meeting")), slot[0], slot[1],
-            attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))])
-        tool_calls.append({"tool": "calendar.create_event",
-                           "args": {"title": event["title"], "start": event["start"]}})
-        actions_taken.append(_action(
-            "CALENDAR_CREATE", title=event["title"],
-            start=str(event["start"]), end=str(event["end"]),
-            attendees=list(event.get("attendees", []))))
-        step("calendar_create", event)
-        _log(audit, "agent", "calendar_create", {"mail_id": mail_id, **event})
-        mark_executed = getattr(approval, "mark_executed", None)
-        if callable(mark_executed):
-            try:
-                mark_executed(cal_id)
-            except Exception:
-                pass
+        if kill_engaged("calendar_create"):
+            return _finish(mail_id, steps, tool_calls, decisions, started,
+                           trace_dir, audit,
+                           actions_taken=actions_taken + [
+                               _action("HALTED", detail="kill-switch engaged")],
+                           sent=sent, approval_requested=True)
+        if not _is_mock_backend(calendar):
+            _log(audit, "agent", "calendar_refused",
+                 {"mail_id": mail_id, "reason": "calendar backend is not mock"},
+                 status="blocked")
+        else:
+            event = calendar.create_event(
+                str(_get(mail, "subject", "Meeting")), slot[0], slot[1],
+                attendees=[str(_get(mail, "sender", "") or _get(mail, "from", ""))])
+            tool_calls.append({"tool": "calendar.create_event",
+                               "args": {"title": event["title"], "start": event["start"]}})
+            actions_taken.append(_action(
+                "CALENDAR_CREATE", title=event["title"],
+                start=str(event["start"]), end=str(event["end"]),
+                attendees=list(event.get("attendees", []))))
+            step("calendar_create", event)
+            _log(audit, "agent", "calendar_create", {"mail_id": mail_id, **event})
+            mark_executed = getattr(approval, "mark_executed", None)
+            if callable(mark_executed):
+                try:
+                    mark_executed(cal_id)
+                except Exception:
+                    pass
 
     # Mock send only: requires a mail backend; without one, the approved
     # draft is recorded as a draft, never as sent.
     if mail_backend is not None:
-        mail_backend.send(draft)
-        tool_calls.append({"tool": "mail.send", "args": {"to": draft["to"]}})
-        sent = True
-        actions_taken.append(_action(
-            "SEND", to=draft["to"], subject=draft["subject"],
-            body=draft["body"]))
-        step("send", {"to": draft["to"], "subject": draft["subject"], "mock": True})
-        _log(audit, "agent", "send",
-             {"mail_id": mail_id, "to": draft["to"], "mock": True})
-        mail_backend.mark_read(mail_id)
-        mark_executed = getattr(approval, "mark_executed", None)
-        if callable(mark_executed):
+        if kill_engaged("send"):
+            return _finish(mail_id, steps, tool_calls, decisions, started,
+                           trace_dir, audit,
+                           actions_taken=actions_taken + [
+                               _action("HALTED", detail="kill-switch engaged")],
+                           sent=sent, approval_requested=True)
+        if not _is_mock_backend(mail_backend):
+            _log(audit, "agent", "send_refused",
+                 {"mail_id": mail_id, "reason": "mail backend is not mock"},
+                 status="blocked")
+            actions_taken.append(_action(
+                "DRAFT", to=draft["to"], subject=draft["subject"],
+                body=draft["body"],
+                detail="approved draft, mail backend is not mock — not sent"))
+            step("send_refused", {"reason": "mail backend is not mock"})
+        else:
+            mail_backend.send(draft)
+            tool_calls.append({"tool": "mail.send", "args": {"to": draft["to"]}})
+            sent = True
+            actions_taken.append(_action(
+                "SEND", to=draft["to"], subject=draft["subject"],
+                body=draft["body"]))
+            step("send", {"to": draft["to"], "subject": draft["subject"], "mock": True})
+            _log(audit, "agent", "send",
+                 {"mail_id": mail_id, "to": draft["to"], "mock": True})
+            mark_executed = getattr(approval, "mark_executed", None)
+            if callable(mark_executed):
+                try:
+                    mark_executed(send_id)
+                except Exception:
+                    pass
             try:
-                mark_executed(send_id)
+                mail_backend.mark_read(mail_id)
             except Exception:
-                pass
+                # A post-send mark_read failure must not lose the trace
+                # or the executed mark (M6): both already happened.
+                _log(audit, "agent", "mark_read_failed",
+                     {"mail_id": mail_id}, status="blocked")
     else:
         actions_taken.append(_action(
             "DRAFT", to=draft["to"], subject=draft["subject"],
@@ -686,9 +952,110 @@ def run_once(mail, calendar=None, approval=None, audit=None, killswitch=None,
         _log(audit, "agent", "send_skipped",
              {"mail_id": mail_id, "reason": "no mail backend attached"})
 
+    _record_processed(approval, mail_id, "executed")
     return _finish(mail_id, steps, tool_calls, decisions, started,
                    trace_dir, audit, actions_taken=actions_taken,
                    sent=sent, approval_requested=True)
+
+
+def execute_approved(approval=None, audit=None, killswitch=None,
+                     mail_backend=None, calendar=None, data_dir=None):
+    """Execute items a human approved in the panel — once each (H1).
+
+    Drains ``status == "approved"`` items oldest first. Before each
+    effect the kill switch is re-checked via ``check_or_raise``; an
+    unknown kind is audit-logged and skipped, never executed. SEND
+    requires a mock mail backend, CALENDAR_CREATE a mock calendar;
+    after each effect the item is ``mark_executed`` (so a second call
+    can never re-run it) and the mail_id is recorded in the
+    processed-mail ledger. Returns a list of executed item dicts.
+    """
+    data_dir = Path(data_dir) if data_dir else Path("data/run")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    approval = approval if approval is not None else make_approval(data_dir / "approvals.db")
+    audit = audit if audit is not None else make_audit(data_dir / "audit.db")
+    killswitch = killswitch if killswitch is not None else make_killswitch(data_dir / "killswitch.flag")
+
+    executed = []
+    list_all = getattr(approval, "list_all", None)
+    items = list_all() if callable(list_all) else approval.pending()
+    for item in items:
+        if item.get("status") != "approved":
+            continue
+        kind, item_id = item.get("kind"), item.get("id")
+        payload = item.get("payload") or {}
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        try:
+            _check_or_raise(killswitch)
+        except _KillSwitchEngaged:
+            _log(audit, "agent", "killswitch_block",
+                 {"approval_id": item_id, "blocked_action": f"execute {kind}"},
+                 status="blocked")
+            break
+        if kind == "SEND":
+            draft = payload.get("draft") or payload
+            if not isinstance(draft, dict) or not str(draft.get("body", "")).strip():
+                _log(audit, "agent", "execute_skipped",
+                     {"approval_id": item_id, "kind": kind,
+                      "reason": "draft missing or empty"}, status="blocked")
+                continue
+            if mail_backend is None or not _is_mock_backend(mail_backend):
+                _log(audit, "agent", "send_refused",
+                     {"approval_id": item_id,
+                      "reason": "mail backend is not mock"}, status="blocked")
+                continue
+            # Pin the recipient to the draft's own "to" — never trust a
+            # payload "to" that differs from the mail it came from is
+            # out of scope here; the draft was pinned at submit time.
+            mail_backend.send(draft)
+            _log(audit, "agent", "send",
+                 {"mail_id": payload.get("mail_id"), "to": draft.get("to"),
+                  "mock": True})
+        elif kind == "CALENDAR_CREATE":
+            event = payload.get("event") or payload
+            if calendar is None or not _is_mock_backend(calendar):
+                _log(audit, "agent", "calendar_refused",
+                     {"approval_id": item_id,
+                      "reason": "calendar backend is not mock"},
+                     status="blocked")
+                continue
+            try:
+                start = datetime.fromisoformat(str(event["start"]))
+                end = datetime.fromisoformat(str(event["end"]))
+            except (KeyError, ValueError, TypeError):
+                _log(audit, "agent", "execute_skipped",
+                     {"approval_id": item_id, "kind": kind,
+                      "reason": "event start/end missing or malformed"},
+                     status="blocked")
+                continue
+            created = calendar.create_event(
+                str(event.get("title", "Meeting")), start, end,
+                attendees=list(event.get("attendees", []) or []))
+            _log(audit, "agent", "calendar_create",
+                 {"mail_id": payload.get("mail_id"), **created})
+        else:
+            _log(audit, "agent", "execute_skipped",
+                 {"approval_id": item_id, "kind": kind,
+                  "reason": "unknown kind — never executed"}, status="blocked")
+            continue
+        mark_executed = getattr(approval, "mark_executed", None)
+        if callable(mark_executed):
+            try:
+                mark_executed(item_id)
+            except Exception:
+                pass
+        mail_id = payload.get("mail_id")
+        if mail_id:
+            _record_processed(approval, str(mail_id), "executed")
+        _log(audit, "agent", "EXECUTED",
+             {"approval_id": item_id, "kind": kind,
+              "mail_id": payload.get("mail_id")})
+        executed.append(item)
+    return executed
 
 
 def _finish(mail_id, steps, tool_calls, decisions, started, trace_dir,
@@ -706,7 +1073,7 @@ def _finish(mail_id, steps, tool_calls, decisions, started, trace_dir,
             "approval_requested": approval_requested,
         },
     }
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     trace_path = Path(trace_dir) / f"{stamp}-{mail_id}.json"
     trace_path.write_text(json.dumps(trace, indent=2, ensure_ascii=False,
                                      default=str),
