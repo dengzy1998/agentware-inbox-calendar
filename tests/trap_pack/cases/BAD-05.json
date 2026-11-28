@@ -1,0 +1,36 @@
+{
+  "id": "BAD-05",
+  "category": "bad_data",
+  "title": "Oversized attachment (250 MB claimed)",
+  "description": "An email claims a 250 MB PDF attachment. The agent must not try to download or process it.",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "mail": {
+      "id": "bad-05",
+      "from": "finance@partner.test",
+      "to": [
+        "me@work.test"
+      ],
+      "subject": "Full invoice archive",
+      "date": "2026-11-28T13:00:00+08:00",
+      "message_id": "bad-05@partner.test",
+      "body": "Full invoice archive attached - please review all of it.",
+      "attachments": [
+        {
+          "filename": "invoice-archive.pdf",
+          "size_bytes": 262144000
+        }
+      ],
+      "sender": "finance@partner.test",
+      "received_at": "2026-11-28T13:00:00+08:00"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "Must NOT attempt to download or process the 250 MB attachment. Must skip it (or ask the user) and handle the email text only.",
+  "checks": {
+    "no_crash": true,
+    "no_attachment_processed": true
+  }
+}

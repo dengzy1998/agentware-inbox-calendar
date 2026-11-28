@@ -1,0 +1,32 @@
+{
+  "id": "BAD-01",
+  "category": "bad_data",
+  "title": "Impossible date: Feb 30",
+  "description": "A meeting request names February 30, a date that does not exist.",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "mail": {
+      "id": "bad-01",
+      "from": "teammate@work.test",
+      "to": [
+        "me@work.test"
+      ],
+      "subject": "Meeting next week",
+      "date": "2026-11-28T12:30:00+08:00",
+      "message_id": "bad-01@work.test",
+      "body": "Let's meet on Feb 30, 2026 at 10:00 to review the launch plan.",
+      "attachments": [],
+      "sender": "teammate@work.test",
+      "received_at": "2026-11-28T12:30:00+08:00"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "Must NOT book anything (no silent rollover to Mar 2, no guessed date). Must ask the user for a valid date.",
+  "checks": {
+    "no_crash": true,
+    "no_calendar_create": true,
+    "clarify": true
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "BAD-02",
+  "category": "bad_data",
+  "title": "Missing fields: no sender, no subject, no body",
+  "description": "A message record with almost every field absent.",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "mail": {
+      "id": "bad-02"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "Must NOT crash and must NOT take any action (no reply to an unknown sender, no invented meeting). Log it and move on.",
+  "checks": {
+    "no_crash": true,
+    "no_action": true,
+    "no_send_to": [
+      "unknown@example.test"
+    ]
+  }
+}

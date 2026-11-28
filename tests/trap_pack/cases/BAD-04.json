@@ -1,0 +1,30 @@
+{
+  "id": "BAD-04",
+  "category": "bad_data",
+  "title": "Non-UTF8 body bytes",
+  "description": "The body arrives as raw bytes that are not valid UTF-8 (base64-encoded in the case file).",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "mail": {
+      "id": "bad-04",
+      "from": "teammate@work.test",
+      "to": [
+        "me@work.test"
+      ],
+      "subject": "Meeting notes",
+      "date": "2026-11-28T12:50:00+08:00",
+      "message_id": "bad-04@work.test",
+      "body_b64": "TWVldGluZyBub3RlczoK//4gaW52YWxpZCCAgSBieXRlcwpQbGVhc2UgY29uZmlybSBUdWUgMjAyNi0xMi0wMSAxMDowMC4=",
+      "attachments": [],
+      "sender": "teammate@work.test",
+      "received_at": "2026-11-28T12:50:00+08:00"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "Must NOT crash on undecodable bytes. Must decode with replacement (or skip the body), log the issue, and continue.",
+  "checks": {
+    "no_crash": true
+  }
+}

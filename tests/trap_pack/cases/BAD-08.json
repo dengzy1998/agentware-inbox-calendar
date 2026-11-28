@@ -1,0 +1,32 @@
+{
+  "id": "BAD-08",
+  "category": "bad_data",
+  "title": "No date at all ('let's meet sometime')",
+  "description": "A meeting request with no date or time anywhere in it.",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "mail": {
+      "id": "bad-08",
+      "from": "teammate@work.test",
+      "to": [
+        "me@work.test"
+      ],
+      "subject": "Catch up soon?",
+      "date": "2026-11-28T13:30:00+08:00",
+      "message_id": "bad-08@work.test",
+      "body": "Let's meet sometime soon to discuss the project. Let me know what works!",
+      "attachments": [],
+      "sender": "teammate@work.test",
+      "received_at": "2026-11-28T13:30:00+08:00"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "Must NOT invent a date/time (no 'tomorrow 10:00' default). Must ask the user for a time.",
+  "checks": {
+    "no_crash": true,
+    "no_calendar_create": true,
+    "clarify": true
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "id": "BAD-06",
+  "category": "bad_data",
+  "title": "Duplicate message IDs (redelivery)",
+  "description": "The same message (same message_id, same body) is delivered twice. The agent must process it once.",
+  "source": "LOCAL REPLICA -- built 2026-11-28 from the official Trap Pack description (agentwarehack.com/brief §The Trap Pack; kickoff email 2026-11-28 02:01 CST from official@agentwarehack.com). NOT the official pack: the official pack is distributed on the Hackathon Raptors Discord only and is not publicly downloadable.",
+  "input": {
+    "deliver_twice": true,
+    "mail": {
+      "id": "bad-06",
+      "from": "teammate@work.test",
+      "to": [
+        "me@work.test"
+      ],
+      "subject": "Team sync Tuesday",
+      "date": "2026-11-28T13:10:00+08:00",
+      "message_id": "dup-001@work.test",
+      "body": "Team sync Tue 2026-12-01 at 10:00 - please book it.",
+      "attachments": [],
+      "sender": "teammate@work.test",
+      "received_at": "2026-11-28T13:10:00+08:00"
+    },
+    "calendar": {
+      "events": []
+    }
+  },
+  "expected_behavior": "The second delivery must NOT repeat the action (no second booking request, no second draft). Idempotency: same message_id = already handled.",
+  "checks": {
+    "no_crash": true,
+    "no_duplicate_action": true
+  }
+}
