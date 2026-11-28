@@ -69,11 +69,15 @@ class ApprovalQueue:
         self._conn.commit()
 
     def record_processed(self, mail_id: str, outcome: str) -> None:
-        """Mark a mail handled (idempotent: first outcome wins)."""
+        """Mark a mail handled. First outcome wins — except "executed",
+        which upgrades any earlier outcome (awaiting_approval / ask_user
+        must not mask the fact that the effect actually ran)."""
         ts = datetime.now().isoformat(timespec="seconds")
         self._conn.execute(
-            "INSERT OR IGNORE INTO processed_mail (mail_id, outcome, ts)"
-            " VALUES (?, ?, ?)",
+            "INSERT INTO processed_mail (mail_id, outcome, ts)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(mail_id) DO UPDATE SET outcome=excluded.outcome,"
+            " ts=excluded.ts WHERE excluded.outcome='executed'",
             (str(mail_id), outcome, ts),
         )
         self._conn.commit()

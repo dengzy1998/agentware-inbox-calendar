@@ -104,3 +104,27 @@ Severity scale: **High** = wrong send / wrong booking / safety gate bypassed or 
 ## Verdict
 
 **Shippable as a Day-1 skeleton: yes, with the asterisk that the demo script must avoid the known holes — but not shippable as a system you would let near a real mailbox.** The safety story the project tells is real where it counts most: nothing is sent or booked without an approval record (verified end-to-end, `test_agent.py:37`, and across all 24 trap cases with `sent=False` everywhere), the injection firewall catches the canonical attacks, the audit chain genuinely detects tampering, and the test suite is honest work — 103 tests, all passing, mostly against the real code rather than mocks. The trap pack going from 14/24 (10:49) to 24/24 (current code) shows the hardening pass actually landed. What would embarrass us in front of 30 judges is not a missing feature but the gap between the documented flow and the built flow: **there is no code that executes a human's panel approval (H1)**, so the flagship human-in-the-loop demo dead-ends at the Approve button; **re-delivery after execution double-sends and double-books (H2)**; **the CLI path drops the very fields the firewall scans (H4)**; and **the commonest real-world time format, `2:00pm`, is treated as malformed (H3)**. Before the Day-3 demo, the must-fix list is short and mechanical: (1) build `execute_approved()` and wire it to the panel/`run.py`; (2) dedup on executed mail_ids, not just pending approvals; (3) fix the `_TIME_AMPM_RE` `00pm` false match; (4) carry `attachments`/`thread`/`calendar_invite`/`user_instruction` through `MailItem`; (5) validate LLM triage/draft outputs and pin the draft recipient. The Mediums (working-hours check, constraint-phrase tolerance, first-time-token pairing, post-send crash guard, kill-switch re-check before effects, dedup ordering, trap-harness check tightening) are a solid Day-2 backlog; the Lows are polish. Fix H1–H5 and the demo story — approve in the panel, watch exactly one send and one booking, survive a re-delivery, book a `2:00pm` meeting, quarantine an attachment injection through the real CLI — becomes true instead of aspirational.
+
+---
+
+## Recheck of fix commit 6e1a5fa (2026-11-28 ~12:05–12:20 CST)
+
+Focused Xingchi recheck of the diff 47f8735..6e1a5fa (log: review-logs/xingchi-recheck-20261128.log).
+Verdict: all 46 fixes verified present and correct, except two items — both fixed in this
+follow-up commit and verified by the coordinator (suite + Trap Pack re-run green):
+
+- **M12 incomplete** — day-first "29 Feb" with ref date 2028-03-01 raised ValueError
+  instead of rolling to the next leap year (calendar.py day-first branch). Fixed: leap-year
+  scan mirrors the month-first branch. New regression test added.
+- **NEW Medium** — `execute_approved()` swallowed `mark_executed()` failures and still
+  reported the item executed, so a retry would re-send/re-book. Fixed: failure is now
+  audited (`execute_mark_failed`), the item still counts executed via a per-(mail, kind)
+  ledger entry, and `execute_approved()` skips any item whose mail+kind is already recorded
+  executed. Ledger rule adjusted: "executed" upgrades an earlier outcome
+  (awaiting_approval/ask_user must not mask a completed effect). New regression test added
+  (flaky queue whose mark_executed raises; retry sends once total). Note: the first
+  per-mail (not per-kind) guard implementation regressed the m010 SEND+CALENDAR_CREATE
+  pair — caught by the suite, fixed to per-(mail, kind) keys.
+- Rechecker's own test run reported 144 passed / 1 failed / 2 errors on panel tests due to
+  `PermissionError` binding a localhost socket inside the Xingchi sandbox — not a code
+  defect; the coordinator's direct run passes all panel tests (148 passed total).

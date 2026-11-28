@@ -165,6 +165,14 @@ def test_parse_feb29_rolls_to_next_leap_year():
     parsed = parse_meeting_time("Meet Feb 29 at 10:00",
                                 ref_date=date(2026, 11, 28))
     assert parsed["date"] == date(2028, 2, 29)
+    # Day-first form, ref date already past Feb 29 of a leap year:
+    # must roll to the NEXT leap year, not raise.
+    parsed = parse_meeting_time("Meet 29 Feb at 10:00",
+                                ref_date=date(2028, 3, 1))
+    assert parsed["date"] == date(2032, 2, 29)
+    parsed = parse_meeting_time("Meet 29 Feb at 10:00",
+                                ref_date=date(2026, 11, 28))
+    assert parsed["date"] == date(2028, 2, 29)
 
 
 def test_parse_time_nearest_date_mention():

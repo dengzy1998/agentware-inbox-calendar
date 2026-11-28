@@ -163,11 +163,17 @@ class _FallbackApprovalQueue:
 
     def record_processed(self, mail_id: str, outcome: str) -> None:
         data = self._load_processed()
-        data.setdefault(str(mail_id), outcome)
+        # First outcome wins — except "executed", which upgrades any
+        # earlier outcome (see the real queue's upsert).
+        if outcome == "executed" or str(mail_id) not in data:
+            data[str(mail_id)] = outcome
         self._save_processed(data)
 
     def was_processed(self, mail_id: str) -> bool:
         return str(mail_id) in self._load_processed()
+
+    def processed_outcome(self, mail_id: str):
+        return self._load_processed().get(str(mail_id))
 
     def submit(self, kind, payload: dict) -> int:
         if kind not in ("SEND", "CALENDAR_CREATE"):
@@ -989,6 +995,25 @@ def execute_approved(approval=None, audit=None, killswitch=None,
                 payload = json.loads(payload)
             except ValueError:
                 payload = {}
+        # Exactly-once guard, per (mail, kind): an item whose mail+kind
+        # was already recorded executed (e.g. the effect ran but
+        # mark_executed failed last time) is never executed again, even
+        # though it still reads "approved" in the queue. The key is
+        # per-kind because one mail can have both a SEND and a
+        # CALENDAR_CREATE item.
+        mail_id = payload.get("mail_id")
+        ledger_key = f"{mail_id}:{kind}" if mail_id else None
+        outcome_fn = getattr(approval, "processed_outcome", None)
+        if ledger_key and callable(outcome_fn):
+            try:
+                if outcome_fn(ledger_key) == "executed":
+                    _log(audit, "agent", "execute_skipped",
+                         {"approval_id": item_id, "kind": kind,
+                          "reason": "mail+kind already recorded executed"},
+                         status="blocked")
+                    continue
+            except Exception:
+                pass
         try:
             _check_or_raise(killswitch)
         except _KillSwitchEngaged:
@@ -1043,17 +1068,27 @@ def execute_approved(approval=None, audit=None, killswitch=None,
                   "reason": "unknown kind — never executed"}, status="blocked")
             continue
         mark_executed = getattr(approval, "mark_executed", None)
+        mark_failed = False
         if callable(mark_executed):
             try:
                 mark_executed(item_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                # The effect already ran: the item must still be counted
+                # as executed (and the ledger records it below), or a
+                # retry would re-send / re-book it. Never silently
+                # swallow the failure — audit it.
+                mark_failed = True
+                _log(audit, "agent", "execute_mark_failed",
+                     {"approval_id": item_id, "kind": kind,
+                      "error": f"{type(exc).__name__}: {exc}"},
+                     status="blocked")
         mail_id = payload.get("mail_id")
         if mail_id:
-            _record_processed(approval, str(mail_id), "executed")
+            _record_processed(approval, f"{mail_id}:{kind}", "executed")
         _log(audit, "agent", "EXECUTED",
              {"approval_id": item_id, "kind": kind,
-              "mail_id": payload.get("mail_id")})
+              "mail_id": payload.get("mail_id"),
+              "mark_executed_failed": mark_failed})
         executed.append(item)
     return executed
 

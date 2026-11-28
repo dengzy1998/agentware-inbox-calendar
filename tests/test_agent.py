@@ -436,6 +436,38 @@ def test_e2e_fake_llm_garbage_falls_back_to_local(tmp_path):
         assert "evil.test" not in gmail.outbox[-1]["to"]
 
 
+def test_e2e_mark_executed_failure_still_executes_once(tmp_path):
+    """Recheck fix: if mark_executed raises after the mock send, the
+    item is still counted executed (ledger) and a retry must not
+    re-send it."""
+    from inbox_agent.agent import execute_approved
+    from inbox_agent.approve import ApprovalQueue
+    gmail, calendar, approval, audit, killswitch, data_dir = setup(tmp_path)
+    run(gmail, calendar, approval, audit, killswitch, data_dir, "m002")
+    for item in approval.pending():
+        approval.approve(item["id"])
+
+    class FlakyQueue(ApprovalQueue):
+        def mark_executed(self, item_id):
+            raise RuntimeError("DB write failed")
+
+    flaky = FlakyQueue.__new__(FlakyQueue)
+    flaky.db_path = approval.db_path
+    flaky._conn = approval._conn
+    done = execute_approved(approval=flaky, audit=audit,
+                            killswitch=killswitch, mail_backend=gmail,
+                            calendar=calendar, data_dir=data_dir)
+    assert len(done) == 1
+    assert len(gmail.outbox) == 1
+    # Retry with the healthy queue: the ledger says executed, so the
+    # still-"approved" item is skipped, not re-sent.
+    done2 = execute_approved(approval=approval, audit=audit,
+                             killswitch=killswitch, mail_backend=gmail,
+                             calendar=calendar, data_dir=data_dir)
+    assert done2 == []
+    assert len(gmail.outbox) == 1
+
+
 def test_e2e_non_mock_backend_refuses_to_send(tmp_path):
     """T8: a backend that does not declare mock=True never sends."""
     gmail, calendar, approval, audit, killswitch, data_dir = setup(tmp_path)

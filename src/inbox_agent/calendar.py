@@ -245,7 +245,22 @@ def parse_meeting_time(text: str, ref_date: date | None = None):
                 else:
                     raise ValueError(f"invalid date {m.group(0)!r}") from exc
             if candidate < ref_date:
-                candidate = date(year + 1, month, day_num)
+                try:
+                    candidate = date(year + 1, month, day_num)
+                except ValueError as exc:
+                    if month == 2 and day_num == 29:
+                        candidate = None
+                        for y in range(year + 2, year + 10):
+                            try:
+                                candidate = date(y, 2, 29)
+                                break
+                            except ValueError:
+                                continue
+                        if candidate is None:  # pragma: no cover
+                            raise ValueError(
+                                f"invalid date {m.group(0)!r}") from exc
+                    else:
+                        raise ValueError(f"invalid date {m.group(0)!r}") from exc
             day = candidate
             date_end = m.end()
     if day is None:
