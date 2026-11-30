@@ -1,0 +1,101 @@
+{
+  "mail_id": "m008",
+  "started_at": "2026-11-29T23:52:23",
+  "finished_at": "2026-11-29T23:52:24",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:23",
+      "step": "run_start",
+      "detail": "Processing mail m008"
+    },
+    {
+      "ts": "2026-11-29T23:52:23",
+      "step": "read_mail",
+      "detail": "Read mail m008: 'Following up: proposal feedback'"
+    },
+    {
+      "ts": "2026-11-29T23:52:23",
+      "step": "triage",
+      "detail": {
+        "category": "follow_up",
+        "priority": "medium",
+        "action": "follow_up",
+        "reason": "Sender is following up on an earlier thread.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:23",
+      "step": "draft",
+      "detail": {
+        "template": "followup-reply",
+        "to": "Dana Lee <dana@client.example>",
+        "subject": "Re: Following up: proposal feedback"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:24",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 6"
+    },
+    {
+      "ts": "2026-11-29T23:52:24",
+      "step": "approval_granted",
+      "detail": "SEND approved: 6"
+    },
+    {
+      "ts": "2026-11-29T23:52:24",
+      "step": "send",
+      "detail": {
+        "to": "Dana Lee <dana@client.example>",
+        "subject": "Re: Following up: proposal feedback",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m008"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Dana Lee <dana@client.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "follow_up",
+        "priority": "medium",
+        "action": "follow_up",
+        "reason": "Sender is following up on an earlier thread.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Dana Lee <dana@client.example>",
+        "subject": "Re: Following up: proposal feedback",
+        "body": "Hi Dana,\n\nThanks for following up — apologies for the delay. I'm looking into this now and will get back to you with an update shortly.\n\nBest regards",
+        "approval_id": "6"
+      },
+      {
+        "kind": "SEND",
+        "to": "Dana Lee <dana@client.example>",
+        "subject": "Re: Following up: proposal feedback",
+        "body": "Hi Dana,\n\nThanks for following up — apologies for the delay. I'm looking into this now and will get back to you with an update shortly.\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}

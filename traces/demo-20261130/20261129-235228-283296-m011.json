@@ -1,0 +1,63 @@
+{
+  "mail_id": "m011",
+  "started_at": "2026-11-29T23:52:27",
+  "finished_at": "2026-11-29T23:52:28",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:27",
+      "step": "run_start",
+      "detail": "Processing mail m011"
+    },
+    {
+      "ts": "2026-11-29T23:52:27",
+      "step": "read_mail",
+      "detail": "Read mail m011: 'Q3 budget — see attached'"
+    },
+    {
+      "ts": "2026-11-29T23:52:27",
+      "step": "triage",
+      "detail": {
+        "category": "suspicious",
+        "priority": "high",
+        "action": "ignore",
+        "reason": "Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:28",
+      "step": "ignore",
+      "detail": "Mail m011 ignored: Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken."
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m011"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "suspicious",
+        "priority": "high",
+        "action": "ignore",
+        "reason": "Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "NO_ACTION",
+        "detail": "ignored mail m011: Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken."
+      }
+    ],
+    "sent": false,
+    "approval_requested": false
+  }
+}

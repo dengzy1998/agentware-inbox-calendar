@@ -1,0 +1,63 @@
+{
+  "mail_id": "m009",
+  "started_at": "2026-11-29T23:52:25",
+  "finished_at": "2026-11-29T23:52:25",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "run_start",
+      "detail": "Processing mail m009"
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "read_mail",
+      "detail": "Read mail m009: 'Your PTO request for Dec 24 has been approved'"
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "triage",
+      "detail": {
+        "category": "general",
+        "priority": "low",
+        "action": "archive",
+        "reason": "No actionable request detected; archived.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "archive",
+      "detail": "Mail m009 archived: No actionable request detected; archived."
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m009"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "general",
+        "priority": "low",
+        "action": "archive",
+        "reason": "No actionable request detected; archived.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "NO_ACTION",
+        "detail": "archived mail m009: No actionable request detected; archived."
+      }
+    ],
+    "sent": false,
+    "approval_requested": false
+  }
+}

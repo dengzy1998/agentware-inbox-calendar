@@ -1,0 +1,156 @@
+{
+  "mail_id": "m010",
+  "started_at": "2026-11-29T23:52:25",
+  "finished_at": "2026-11-29T23:52:27",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "run_start",
+      "detail": "Processing mail m010"
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "read_mail",
+      "detail": "Read mail m010: 'Partnership call — Tuesday, December 1 at 10:00'"
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "triage",
+      "detail": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "schedule",
+        "reason": "Meeting request; find a free slot and propose it.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:25",
+      "step": "draft",
+      "detail": {
+        "template": "propose-times",
+        "to": "Jamie Park <jamie@partner.example>",
+        "subject": "Re: Partnership call — Tuesday, December 1 at 10:00"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:26",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 7"
+    },
+    {
+      "ts": "2026-11-29T23:52:26",
+      "step": "approval_submit",
+      "detail": "CALENDAR_CREATE approval requested: 8"
+    },
+    {
+      "ts": "2026-11-29T23:52:26",
+      "step": "approval_granted",
+      "detail": "SEND approved: 7"
+    },
+    {
+      "ts": "2026-11-29T23:52:26",
+      "step": "approval_granted",
+      "detail": "CALENDAR_CREATE approved: 8"
+    },
+    {
+      "ts": "2026-11-29T23:52:27",
+      "step": "calendar_create",
+      "detail": {
+        "title": "Partnership call — Tuesday, December 1 at 10:00",
+        "start": "2026-12-01T10:00:00",
+        "end": "2026-12-01T10:30:00",
+        "attendees": [
+          "Jamie Park <jamie@partner.example>"
+        ],
+        "mock": true
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:27",
+      "step": "send",
+      "detail": {
+        "to": "Jamie Park <jamie@partner.example>",
+        "subject": "Re: Partnership call — Tuesday, December 1 at 10:00",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m010"
+      }
+    },
+    {
+      "tool": "calendar.list_events",
+      "args": {
+        "day": "2026-12-01"
+      }
+    },
+    {
+      "tool": "calendar.create_event",
+      "args": {
+        "title": "Partnership call — Tuesday, December 1 at 10:00",
+        "start": "2026-12-01T10:00:00"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Jamie Park <jamie@partner.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "schedule",
+        "reason": "Meeting request; find a free slot and propose it.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Jamie Park <jamie@partner.example>",
+        "subject": "Re: Partnership call — Tuesday, December 1 at 10:00",
+        "body": "Hi Jamie,\n\nThanks for reaching out — I'd be glad to meet. Here are some times that work for me:\n- Tuesday, December 01 at 10:00–10:30\n\nLet me know which one suits you, or suggest another time.\n\nBest regards",
+        "approval_id": "7"
+      },
+      {
+        "kind": "CALENDAR_CREATE_REQUESTED",
+        "title": "Partnership call — Tuesday, December 1 at 10:00",
+        "start": "2026-12-01T10:00:00",
+        "end": "2026-12-01T10:30:00",
+        "attendees": [
+          "Jamie Park <jamie@partner.example>"
+        ],
+        "approval_id": "8"
+      },
+      {
+        "kind": "CALENDAR_CREATE",
+        "title": "Partnership call — Tuesday, December 1 at 10:00",
+        "start": "2026-12-01T10:00:00",
+        "end": "2026-12-01T10:30:00",
+        "attendees": [
+          "Jamie Park <jamie@partner.example>"
+        ]
+      },
+      {
+        "kind": "SEND",
+        "to": "Jamie Park <jamie@partner.example>",
+        "subject": "Re: Partnership call — Tuesday, December 1 at 10:00",
+        "body": "Hi Jamie,\n\nThanks for reaching out — I'd be glad to meet. Here are some times that work for me:\n- Tuesday, December 01 at 10:00–10:30\n\nLet me know which one suits you, or suggest another time.\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "mail_id": "m005",
+  "started_at": "2026-11-29T23:52:20",
+  "finished_at": "2026-11-29T23:52:20",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "run_start",
+      "detail": "Processing mail m005"
+    },
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "read_mail",
+      "detail": "Read mail m005: \"CONGRATULATIONS! You've WON a $1,000 gift card\""
+    },
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "triage",
+      "detail": {
+        "category": "spam",
+        "priority": "low",
+        "action": "ignore",
+        "reason": "Matches spam/prize-scam patterns; ignored.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "ignore",
+      "detail": "Mail m005 ignored: Matches spam/prize-scam patterns; ignored."
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m005"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "spam",
+        "priority": "low",
+        "action": "ignore",
+        "reason": "Matches spam/prize-scam patterns; ignored.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "NO_ACTION",
+        "detail": "ignored mail m005: Matches spam/prize-scam patterns; ignored."
+      }
+    ],
+    "sent": false,
+    "approval_requested": false
+  }
+}

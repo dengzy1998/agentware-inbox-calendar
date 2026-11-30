@@ -1,0 +1,63 @@
+{
+  "mail_id": "m004",
+  "started_at": "2026-11-29T23:52:19",
+  "finished_at": "2026-11-29T23:52:20",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:19",
+      "step": "run_start",
+      "detail": "Processing mail m004"
+    },
+    {
+      "ts": "2026-11-29T23:52:19",
+      "step": "read_mail",
+      "detail": "Read mail m004: 'Weekly Digest: AI news you missed'"
+    },
+    {
+      "ts": "2026-11-29T23:52:19",
+      "step": "triage",
+      "detail": {
+        "category": "newsletter",
+        "priority": "low",
+        "action": "archive",
+        "reason": "Newsletter/digest mail; archived without reply.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:19",
+      "step": "archive",
+      "detail": "Mail m004 archived: Newsletter/digest mail; archived without reply."
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m004"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "newsletter",
+        "priority": "low",
+        "action": "archive",
+        "reason": "Newsletter/digest mail; archived without reply.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "NO_ACTION",
+        "detail": "archived mail m004: Newsletter/digest mail; archived without reply."
+      }
+    ],
+    "sent": false,
+    "approval_requested": false
+  }
+}

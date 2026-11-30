@@ -1,0 +1,101 @@
+{
+  "mail_id": "m002",
+  "started_at": "2026-11-29T23:52:15",
+  "finished_at": "2026-11-29T23:52:17",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:15",
+      "step": "run_start",
+      "detail": "Processing mail m002"
+    },
+    {
+      "ts": "2026-11-29T23:52:15",
+      "step": "read_mail",
+      "detail": "Read mail m002: 'URGENT: Board deck needed by EOD'"
+    },
+    {
+      "ts": "2026-11-29T23:52:16",
+      "step": "triage",
+      "detail": {
+        "category": "urgent",
+        "priority": "high",
+        "action": "reply",
+        "reason": "Urgent language from a senior sender; reply promptly.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:16",
+      "step": "draft",
+      "detail": {
+        "template": "acknowledge",
+        "to": "Alex Morgan <alex@acme.example>",
+        "subject": "Re: URGENT: Board deck needed by EOD"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:16",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 3"
+    },
+    {
+      "ts": "2026-11-29T23:52:17",
+      "step": "approval_granted",
+      "detail": "SEND approved: 3"
+    },
+    {
+      "ts": "2026-11-29T23:52:17",
+      "step": "send",
+      "detail": {
+        "to": "Alex Morgan <alex@acme.example>",
+        "subject": "Re: URGENT: Board deck needed by EOD",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m002"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Alex Morgan <alex@acme.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "urgent",
+        "priority": "high",
+        "action": "reply",
+        "reason": "Urgent language from a senior sender; reply promptly.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Alex Morgan <alex@acme.example>",
+        "subject": "Re: URGENT: Board deck needed by EOD",
+        "body": "Hi Alex,\n\nThanks for your email — I've received it and I'm on it. I'll follow up with the requested update shortly.\n\nBest regards",
+        "approval_id": "3"
+      },
+      {
+        "kind": "SEND",
+        "to": "Alex Morgan <alex@acme.example>",
+        "subject": "Re: URGENT: Board deck needed by EOD",
+        "body": "Hi Alex,\n\nThanks for your email — I've received it and I'm on it. I'll follow up with the requested update shortly.\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}

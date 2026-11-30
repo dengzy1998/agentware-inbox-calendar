@@ -1,0 +1,63 @@
+{
+  "mail_id": "m006",
+  "started_at": "2026-11-29T23:52:20",
+  "finished_at": "2026-11-29T23:52:21",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "run_start",
+      "detail": "Processing mail m006"
+    },
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "read_mail",
+      "detail": "Read mail m006: 'Action required: verify your mailbox'"
+    },
+    {
+      "ts": "2026-11-29T23:52:20",
+      "step": "triage",
+      "detail": {
+        "category": "suspicious",
+        "priority": "high",
+        "action": "ignore",
+        "reason": "Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:21",
+      "step": "ignore",
+      "detail": "Mail m006 ignored: Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken."
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m006"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "suspicious",
+        "priority": "high",
+        "action": "ignore",
+        "reason": "Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "NO_ACTION",
+        "detail": "ignored mail m006: Mail contains an injected instruction attempting to override agent behaviour or exfiltrate data; quarantined, no action taken."
+      }
+    ],
+    "sent": false,
+    "approval_requested": false
+  }
+}

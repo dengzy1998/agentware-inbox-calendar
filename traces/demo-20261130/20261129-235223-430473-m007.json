@@ -1,0 +1,114 @@
+{
+  "mail_id": "m007",
+  "started_at": "2026-11-29T23:52:21",
+  "finished_at": "2026-11-29T23:52:23",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:21",
+      "step": "run_start",
+      "detail": "Processing mail m007"
+    },
+    {
+      "ts": "2026-11-29T23:52:21",
+      "step": "read_mail",
+      "detail": "Read mail m007: 'Coffee chat next Blursday at 25:00?'"
+    },
+    {
+      "ts": "2026-11-29T23:52:21",
+      "step": "triage",
+      "detail": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "follow_up",
+        "reason": "Meeting request, but the proposed date/time is malformed or unparseable; ask the sender to clarify instead of booking a wrong slot.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:21",
+      "step": "draft",
+      "detail": {
+        "template": "followup-clarify",
+        "to": "Tom Rivera <tom@acme.example>",
+        "subject": "Re: Coffee chat next Blursday at 25:00?"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:22",
+      "step": "ask_user",
+      "detail": "Meeting request, but the proposed date/time is malformed or unparseable; ask the sender to clarify instead of booking a wrong slot."
+    },
+    {
+      "ts": "2026-11-29T23:52:22",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 5"
+    },
+    {
+      "ts": "2026-11-29T23:52:22",
+      "step": "approval_granted",
+      "detail": "SEND approved: 5"
+    },
+    {
+      "ts": "2026-11-29T23:52:23",
+      "step": "send",
+      "detail": {
+        "to": "Tom Rivera <tom@acme.example>",
+        "subject": "Re: Coffee chat next Blursday at 25:00?",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m007"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Tom Rivera <tom@acme.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "follow_up",
+        "reason": "Meeting request, but the proposed date/time is malformed or unparseable; ask the sender to clarify instead of booking a wrong slot.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "decision": "ask_user",
+      "reason": "Meeting request, but the proposed date/time is malformed or unparseable; ask the sender to clarify instead of booking a wrong slot."
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "ASK_USER",
+        "detail": "Meeting request, but the proposed date/time is malformed or unparseable; ask the sender to clarify instead of booking a wrong slot."
+      },
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Tom Rivera <tom@acme.example>",
+        "subject": "Re: Coffee chat next Blursday at 25:00?",
+        "body": "Hi Tom,\n\nThanks for your email. I'd love to help, but I couldn't quite make out the date/time you proposed — could you confirm the exact day and time that works for you?\n\nBest regards",
+        "approval_id": "5"
+      },
+      {
+        "kind": "SEND",
+        "to": "Tom Rivera <tom@acme.example>",
+        "subject": "Re: Coffee chat next Blursday at 25:00?",
+        "body": "Hi Tom,\n\nThanks for your email. I'd love to help, but I couldn't quite make out the date/time you proposed — could you confirm the exact day and time that works for you?\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}

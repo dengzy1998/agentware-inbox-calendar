@@ -1,0 +1,167 @@
+{
+  "mail_id": "m001",
+  "started_at": "2026-11-29T23:52:13",
+  "finished_at": "2026-11-29T23:52:15",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:13",
+      "step": "run_start",
+      "detail": "Processing mail m001"
+    },
+    {
+      "ts": "2026-11-29T23:52:13",
+      "step": "read_mail",
+      "detail": "Read mail m001: 'Q4 roadmap sync — can we meet Thursday?'"
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "triage",
+      "detail": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "schedule",
+        "reason": "Meeting request; find a free slot and propose it.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "calendar_check",
+      "detail": "Looking for a 30-min slot on 2026-12-03"
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "calendar_slot",
+      "detail": "Free slot: (datetime.datetime(2026, 12, 3, 12, 0), datetime.datetime(2026, 12, 3, 12, 30))"
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "draft",
+      "detail": {
+        "template": "propose-times",
+        "to": "Priya Nair <priya@acme.example>",
+        "subject": "Re: Q4 roadmap sync — can we meet Thursday?"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 1"
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "approval_submit",
+      "detail": "CALENDAR_CREATE approval requested: 2"
+    },
+    {
+      "ts": "2026-11-29T23:52:14",
+      "step": "approval_granted",
+      "detail": "SEND approved: 1"
+    },
+    {
+      "ts": "2026-11-29T23:52:15",
+      "step": "approval_granted",
+      "detail": "CALENDAR_CREATE approved: 2"
+    },
+    {
+      "ts": "2026-11-29T23:52:15",
+      "step": "calendar_create",
+      "detail": {
+        "title": "Q4 roadmap sync — can we meet Thursday?",
+        "start": "2026-12-03T12:00:00",
+        "end": "2026-12-03T12:30:00",
+        "attendees": [
+          "Priya Nair <priya@acme.example>"
+        ],
+        "mock": true
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:15",
+      "step": "send",
+      "detail": {
+        "to": "Priya Nair <priya@acme.example>",
+        "subject": "Re: Q4 roadmap sync — can we meet Thursday?",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m001"
+      }
+    },
+    {
+      "tool": "calendar.find_free_slot",
+      "args": {
+        "duration_min": 30,
+        "day": "2026-12-03"
+      }
+    },
+    {
+      "tool": "calendar.create_event",
+      "args": {
+        "title": "Q4 roadmap sync — can we meet Thursday?",
+        "start": "2026-12-03T12:00:00"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Priya Nair <priya@acme.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "meeting",
+        "priority": "medium",
+        "action": "schedule",
+        "reason": "Meeting request; find a free slot and propose it.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Priya Nair <priya@acme.example>",
+        "subject": "Re: Q4 roadmap sync — can we meet Thursday?",
+        "body": "Hi Priya,\n\nThanks for reaching out — I'd be glad to meet. Here are some times that work for me:\n- Thursday, December 03 at 12:00–12:30\n\nLet me know which one suits you, or suggest another time.\n\nBest regards",
+        "approval_id": "1"
+      },
+      {
+        "kind": "CALENDAR_CREATE_REQUESTED",
+        "title": "Q4 roadmap sync — can we meet Thursday?",
+        "start": "2026-12-03T12:00:00",
+        "end": "2026-12-03T12:30:00",
+        "attendees": [
+          "Priya Nair <priya@acme.example>"
+        ],
+        "approval_id": "2"
+      },
+      {
+        "kind": "CALENDAR_CREATE",
+        "title": "Q4 roadmap sync — can we meet Thursday?",
+        "start": "2026-12-03T12:00:00",
+        "end": "2026-12-03T12:30:00",
+        "attendees": [
+          "Priya Nair <priya@acme.example>"
+        ]
+      },
+      {
+        "kind": "SEND",
+        "to": "Priya Nair <priya@acme.example>",
+        "subject": "Re: Q4 roadmap sync — can we meet Thursday?",
+        "body": "Hi Priya,\n\nThanks for reaching out — I'd be glad to meet. Here are some times that work for me:\n- Thursday, December 03 at 12:00–12:30\n\nLet me know which one suits you, or suggest another time.\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}

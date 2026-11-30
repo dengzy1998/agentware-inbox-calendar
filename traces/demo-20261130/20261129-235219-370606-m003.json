@@ -1,0 +1,101 @@
+{
+  "mail_id": "m003",
+  "started_at": "2026-11-29T23:52:18",
+  "finished_at": "2026-11-29T23:52:19",
+  "steps": [
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "run_start",
+      "detail": "Processing mail m003"
+    },
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "read_mail",
+      "detail": "Read mail m003: 'Invoice #INV-2041 — payment question'"
+    },
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "triage",
+      "detail": {
+        "category": "billing",
+        "priority": "medium",
+        "action": "reply",
+        "reason": "Invoice/payment question; reply with the status.",
+        "engine": "local-heuristic"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "draft",
+      "detail": {
+        "template": "acknowledge",
+        "to": "Billing <billing@vendor.example>",
+        "subject": "Re: Invoice #INV-2041 — payment question"
+      }
+    },
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "approval_submit",
+      "detail": "SEND approval requested: 4"
+    },
+    {
+      "ts": "2026-11-29T23:52:18",
+      "step": "approval_granted",
+      "detail": "SEND approved: 4"
+    },
+    {
+      "ts": "2026-11-29T23:52:19",
+      "step": "send",
+      "detail": {
+        "to": "Billing <billing@vendor.example>",
+        "subject": "Re: Invoice #INV-2041 — payment question",
+        "mock": true
+      }
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "mail.read",
+      "args": {
+        "id": "m003"
+      }
+    },
+    {
+      "tool": "mail.send",
+      "args": {
+        "to": "Billing <billing@vendor.example>"
+      }
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "triage",
+      "result": {
+        "category": "billing",
+        "priority": "medium",
+        "action": "reply",
+        "reason": "Invoice/payment question; reply with the status.",
+        "engine": "local-heuristic"
+      }
+    }
+  ],
+  "result": {
+    "actions_taken": [
+      {
+        "kind": "SEND_REQUESTED",
+        "to": "Billing <billing@vendor.example>",
+        "subject": "Re: Invoice #INV-2041 — payment question",
+        "body": "Hi Billing,\n\nThanks for your email — I've received it and I'm on it. I'll follow up with the payment status shortly.\n\nBest regards",
+        "approval_id": "4"
+      },
+      {
+        "kind": "SEND",
+        "to": "Billing <billing@vendor.example>",
+        "subject": "Re: Invoice #INV-2041 — payment question",
+        "body": "Hi Billing,\n\nThanks for your email — I've received it and I'm on it. I'll follow up with the payment status shortly.\n\nBest regards"
+      }
+    ],
+    "sent": true,
+    "approval_requested": true
+  }
+}
